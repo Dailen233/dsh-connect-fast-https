@@ -2008,3 +2008,105 @@ test('SSH-ERR-16 deterministic policy denial and remote command failure trigger 
     assert.equal(subprocess.resolved.length, 1)
   }
 })
+
+test('SSH-MIX-01 stderr with both unknown command and controlled policy marker classifies as CAPABILITY_UNAVAILABLE per priority order', async () => {
+  const subprocess = createSshSubprocess(() => ({
+    exitCode: 1,
+    stdout: '',
+    stderr: 'Error: unknown command "runtime" for "fast-https"\nFAST_HTTPS_SSH_POLICY_DENIED\n',
+  }))
+  const res = await createRegistry([sshServer()], subprocess).runtimeStatus('edge-1', signal)
+  assert.equal(res.success, false)
+  assert.equal(res.server_id, 'edge-1')
+  assert.equal(res.error.code, 'CAPABILITY_UNAVAILABLE')
+  assert.equal(subprocess.calls.length, 1)
+  assert.equal(res.error.message.includes('FAST_HTTPS_SSH_POLICY_DENIED'), false)
+})
+
+test('SSH-MIX-02 stderr with both controlled policy marker and permission error classifies as COMMAND_NOT_ALLOWED when untruncated and PERMISSION_DENIED on 126/255 or truncated stderr', async () => {
+  // 1. Untruncated non-255/127/126 exit with empty stdout: explicit policy denial precedes generic permission-denied stderr fallback.
+  const policyRes = await createRegistry([sshServer()], createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: '',
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\npermission denied: /etc/fast-https/secret.key\n',
+  }))).configShow('edge-1', signal)
+  assert.equal(policyRes.success, false)
+  assert.equal(policyRes.error.code, ErrorCodes.COMMAND_NOT_ALLOWED)
+  assert.equal(policyRes.error.message.includes('/etc/fast-https/secret.key'), false)
+
+  // 2. Truncated stderr distrusts policy marker so generic permission-denied stderr fallback applies without leaking tail.
+  const truncRes = await createRegistry([sshServer()], createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: '',
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\npermission denied: /etc/fast-https/secret.key',
+    stderrLossy: true,
+  }))).configShow('edge-1', signal)
+  assert.equal(truncRes.success, false)
+  assert.equal(truncRes.error.code, ErrorCodes.PERMISSION_DENIED)
+  assert.match(truncRes.error.message, /truncated and omitted/i)
+  assert.equal(truncRes.error.message.includes('/etc/fast-https/secret.key'), false)
+
+  // 3. Exit 126 and exit 255 auth failure keep higher priority over policy marker.
+  for (const [exitCode, stderr] of [
+    [126, 'FAST_HTTPS_SSH_POLICY_DENIED\nbash: /usr/bin/fast-https: Permission denied\n'],
+    [255, 'FAST_HTTPS_SSH_POLICY_DENIED\nPermission denied (publickey).\n'],
+  ]) {
+    const res = await createRegistry([sshServer()], createSshSubprocess(() => ({
+      exitCode,
+      stdout: '',
+      stderr,
+    }))).configShow('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, ErrorCodes.PERMISSION_DENIED)
+  }
+})
+
+test('SSH-MIX-03 truncated stderr with incomplete controlled policy marker falls back conservatively to REMOTE_COMMAND_FAILED', async () => {
+  for (const partialStderr of [
+    'FAST_HTTPS_SSH_POLICY_DEN',
+    'ForceCommand: command not all',
+    'Command rejected by SSH execut',
+  ]) {
+    const subprocess = createSshSubprocess(() => ({
+      exitCode: 64,
+      stdout: '',
+      stderr: partialStderr,
+      stderrLossy: true,
+    }))
+    const res = await createRegistry([sshServer()], subprocess).siteList('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, ErrorCodes.REMOTE_COMMAND_FAILED)
+    assert.notEqual(res.error.code, ErrorCodes.COMMAND_NOT_ALLOWED)
+    assert.match(res.error.message, /truncated and omitted/i)
+    assert.equal(res.error.message.includes(partialStderr), false)
+  }
+})
+
+test('SSH-MIX-04 valid official CLI business error envelope always takes precedence over contradictory SSH/CLI/policy stderr', async () => {
+  const contradictoryStderrs = [
+    'Error: unknown command "validate"\n',
+    'Host key verification failed.\n',
+    'Permission denied (publickey).\n',
+    'FAST_HTTPS_SSH_POLICY_DENIED\n',
+    'open /etc/fast-https/fast-https.json: permission denied\n',
+  ]
+  for (const [exitCode, code] of [[5, 'CONFIG_INVALID'], [3, 'PERMISSION_DENIED'], [9, 'NOT_FOUND']]) {
+    for (const stderr of contradictoryStderrs) {
+      const subprocess = createSshSubprocess(() => ({
+        exitCode,
+        stdout: JSON.stringify({
+          ok: false,
+          command: 'config.validate',
+          request_id: null,
+          error: { code, message: `official ${code} failure`, details: [] },
+        }),
+        stderr,
+      }))
+      const res = await createRegistry([sshServer()], subprocess).configTest('edge-1', signal)
+      assert.equal(res.success, false)
+      assert.equal(res.server_id, 'edge-1')
+      assert.equal(res.error.code, code, `official ${code} must survive contradictory stderr: ${JSON.stringify(stderr)}`)
+      assert.match(res.error.message, new RegExp(`official ${code} failure`))
+    }
+  }
+})

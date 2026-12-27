@@ -144,17 +144,69 @@ function isInRestrictedDirs(targetPath, restrictedDirs) {
 }
 
 /**
+ * Reject forbidden override environment variables (custom ssh binaries,
+ * extra args, plaintext passwords, inline private keys, host-key bypasses).
+ *
+ * @param {NodeJS.ProcessEnv} env
+ */
+export function assertNoForbiddenSshEnvOverrides(env) {
+  for (const forbidden of FORBIDDEN_OVERRIDE_ENV_VARS) {
+    if (typeof env?.[forbidden] === 'string' && env[forbidden].length > 0) {
+      throw new RealSshConfigError(
+        'FORBIDDEN_ENV_OVERRIDE',
+        `${forbidden} is not permitted; custom SSH commands, passwords, inline keys, and host-key bypasses are disabled`,
+      )
+    }
+  }
+}
+
+/**
+ * Resolve all candidate representations of the user's personal `~/.ssh` dir.
+ *
+ * @param {string} [homeDir]
+ * @returns {Promise<string[]>}
+ */
+export async function resolvePersonalSshDirs(homeDir) {
+  const personalSshDir = resolve(join(homeDir ?? homedir(), '.ssh'))
+  const restrictedDirs = [personalSshDir]
+  try {
+    const resolvedPersonalSshDir = await realpath(personalSshDir)
+    if (resolvedPersonalSshDir !== personalSshDir) {
+      restrictedDirs.push(resolvedPersonalSshDir)
+    }
+  } catch {
+    // Personal ~/.ssh does not exist or is unreadable; normalized path still enforced.
+  }
+  return restrictedDirs
+}
+
+/**
+ * Check whether two inspected regular files refer to the same path or
+ * underlying inode.
+ *
+ * @param {{ resolvedPath: string, realPath: string, stats: import('node:fs').Stats }} a
+ * @param {{ resolvedPath: string, realPath: string, stats: import('node:fs').Stats }} b
+ * @returns {boolean}
+ */
+export function isSameUnderlyingFile(a, b) {
+  return a.resolvedPath === b.resolvedPath
+    || a.realPath === b.realPath
+    || (a.stats.dev === b.stats.dev && a.stats.ino === b.stats.ino)
+}
+
+/**
  * Parse a strict positive integer environment variable without silent coercion.
  *
  * @param {string | undefined} raw
  * @param {string} name
  * @param {number} min
  * @param {number} max
+ * @param {string} [gateName='FAST_HTTPS_REAL_SSH=1']
  * @returns {number}
  */
-function parseStrictIntEnv(raw, name, min, max) {
+export function parseStrictIntEnv(raw, name, min, max, gateName = 'FAST_HTTPS_REAL_SSH=1') {
   if (typeof raw !== 'string' || raw.length === 0) {
-    throw new RealSshConfigError('MISSING_REQUIRED', `${name} is required when FAST_HTTPS_REAL_SSH=1`)
+    throw new RealSshConfigError('MISSING_REQUIRED', `${name} is required when ${gateName}`)
   }
   if (!STRICT_POSITIVE_INT.test(raw)) {
     throw new RealSshConfigError('INVALID_INTEGER', `${name} must be a positive base-10 integer between ${min} and ${max}`)
@@ -174,11 +226,12 @@ function parseStrictIntEnv(raw, name, min, max) {
  * @param {string | undefined} raw
  * @param {string} name
  * @param {readonly string[]} restrictedDirs
+ * @param {string} [gateName='FAST_HTTPS_REAL_SSH=1']
  * @returns {Promise<{ path: string, resolvedPath: string, realPath: string, stats: import('node:fs').Stats }>}
  */
-async function validateDedicatedRegularFile(raw, name, restrictedDirs) {
+export async function validateDedicatedRegularFile(raw, name, restrictedDirs, gateName = 'FAST_HTTPS_REAL_SSH=1') {
   if (typeof raw !== 'string' || raw.length === 0) {
-    throw new RealSshConfigError('MISSING_REQUIRED', `${name} is required when FAST_HTTPS_REAL_SSH=1`)
+    throw new RealSshConfigError('MISSING_REQUIRED', `${name} is required when ${gateName}`)
   }
   if (raw.trim().length === 0 || CONTROL_OR_LINE_BREAK.test(raw) || raw.includes('"')) {
     throw new RealSshConfigError('INVALID_PATH', `${name} must be a valid path without control characters or double quotes`)
@@ -317,25 +370,8 @@ export async function loadRealSshConfig(env = process.env, options = {}) {
     throw new RealSshConfigError('NOT_ENABLED', 'Real SSH integration tests are disabled; set FAST_HTTPS_REAL_SSH=1 to enable')
   }
 
-  for (const forbidden of FORBIDDEN_OVERRIDE_ENV_VARS) {
-    if (typeof env[forbidden] === 'string' && env[forbidden].length > 0) {
-      throw new RealSshConfigError(
-        'FORBIDDEN_ENV_OVERRIDE',
-        `${forbidden} is not permitted; custom SSH commands, passwords, inline keys, and host-key bypasses are disabled`,
-      )
-    }
-  }
-
-  const personalSshDir = resolve(join(options.homeDir ?? homedir(), '.ssh'))
-  const restrictedDirs = [personalSshDir]
-  try {
-    const resolvedPersonalSshDir = await realpath(personalSshDir)
-    if (resolvedPersonalSshDir !== personalSshDir) {
-      restrictedDirs.push(resolvedPersonalSshDir)
-    }
-  } catch {
-    // Personal ~/.ssh does not exist or is unreadable; normalized path still enforced.
-  }
+  assertNoForbiddenSshEnvOverrides(env)
+  const restrictedDirs = await resolvePersonalSshDirs(options.homeDir)
 
   const host = env.FAST_HTTPS_SSH_HOST
   if (typeof host !== 'string' || host.length === 0) {
@@ -460,10 +496,7 @@ export async function loadRealSshConfig(env = process.env, options = {}) {
   }
 
   // Identity file and known_hosts must never point to the same path or underlying file.
-  const sameUnderlyingFile = identity.resolvedPath === knownHosts.resolvedPath
-    || identity.realPath === knownHosts.realPath
-    || (identity.stats.dev === knownHosts.stats.dev && identity.stats.ino === knownHosts.stats.ino)
-  if (sameUnderlyingFile) {
+  if (isSameUnderlyingFile(identity, knownHosts)) {
     throw new RealSshConfigError(
       'SAME_IDENTITY_AND_KNOWN_HOSTS',
       'FAST_HTTPS_SSH_IDENTITY_FILE and FAST_HTTPS_SSH_KNOWN_HOSTS_FILE must refer to distinct files',

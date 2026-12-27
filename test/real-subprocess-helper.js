@@ -21,6 +21,7 @@ import { access, stat } from 'node:fs/promises'
 import { basename, delimiter, isAbsolute, join } from 'node:path'
 import { apply, Config } from '../index.js'
 import { parseCliEnvelope } from '../lib/cli/envelope.js'
+import { classifySshFailure } from '../lib/cli/run.js'
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/
 const DEFAULT_MAX_BYTES = 262144
@@ -86,7 +87,10 @@ export function extractRemoteArgv(argv) {
  *   exitCode: number | null,
  *   signal: string | null,
  *   spawnError: boolean,
+ *   spawnErrorCode?: string | null,
+ *   terminated?: boolean,
  *   stdout: string,
+ *   stderr?: string,
  *   stdoutTruncated: boolean,
  *   stderrTruncated: boolean,
  * }} input
@@ -94,6 +98,8 @@ export function extractRemoteArgv(argv) {
 export function summarizeSubprocessExecution(input) {
   const remoteArgv = Object.freeze([...(input.remoteArgv ?? [])])
   const commandKey = remoteArgv.length >= 3 ? `${remoteArgv[1]} ${remoteArgv[2]}` : ''
+  const trimmedStdout = String(input.stdout ?? '').trim()
+  const stdoutBlank = trimmedStdout.length === 0
 
   let parsedJson = false
   /** @type {string | null} */
@@ -112,10 +118,9 @@ export function summarizeSubprocessExecution(input) {
     && typeof input.exitCode === 'number'
     && !input.stdoutTruncated
   ) {
-    const text = String(input.stdout ?? '').trim()
-    if (text.length > 0) {
+    if (!stdoutBlank) {
       try {
-        const parsed = JSON.parse(text)
+        const parsed = JSON.parse(trimmedStdout)
         if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
           parsedJson = true
           if (typeof parsed.command === 'string' && parsed.command.length > 0) {
@@ -128,7 +133,7 @@ export function summarizeSubprocessExecution(input) {
     }
 
     if (parsedJson) {
-      const envelope = parseCliEnvelope(text, {
+      const envelope = parseCliEnvelope(trimmedStdout, {
         command: commandKey,
         exitCode: input.exitCode,
       })
@@ -147,6 +152,26 @@ export function summarizeSubprocessExecution(input) {
     }
   }
 
+  /** @type {string | null} */
+  let sshFailureCategory = null
+  if (
+    input.transport === 'ssh'
+    && !input.spawnError
+    && input.signal === null
+    && typeof input.exitCode === 'number'
+    && input.exitCode !== 0
+    && !input.stdoutTruncated
+    && parseFailed
+  ) {
+    const classified = classifySshFailure({
+      exitCode: input.exitCode,
+      stdout: input.stdout,
+      stderr: input.stderr ?? '',
+      stderrTruncated: Boolean(input.stderrTruncated),
+    })
+    sshFailureCategory = classified?.category ?? null
+  }
+
   return Object.freeze({
     index: input.index,
     transport: input.transport,
@@ -155,8 +180,12 @@ export function summarizeSubprocessExecution(input) {
     exitCode: typeof input.exitCode === 'number' ? input.exitCode : null,
     signal: typeof input.signal === 'string' ? input.signal : null,
     spawnError: Boolean(input.spawnError),
+    spawnErrorCode: input.spawnError && typeof input.spawnErrorCode === 'string' ? input.spawnErrorCode : null,
+    terminated: Boolean(input.terminated),
+    stdoutBlank,
     stdoutTruncated: Boolean(input.stdoutTruncated),
     stderrTruncated: Boolean(input.stderrTruncated),
+    sshFailureCategory,
     envelope: Object.freeze({
       parsedJson,
       parseFailed,
@@ -353,6 +382,7 @@ export function createRealSubprocess(options = {}) {
       /** @type {ReturnType<typeof setTimeout> | undefined} */
       let killTimer
       let settled = false
+      let terminatedByCaller = false
 
       const clearKillTimer = () => {
         if (killTimer !== undefined) {
@@ -364,6 +394,7 @@ export function createRealSubprocess(options = {}) {
       const forceKill = () => {
         clearKillTimer()
         if (!settled && child.exitCode === null && child.signalCode === null) {
+          terminatedByCaller = true
           try {
             child.kill('SIGKILL')
           } catch {
@@ -374,6 +405,7 @@ export function createRealSubprocess(options = {}) {
 
       const terminate = () => {
         if (settled || child.exitCode !== null || child.signalCode !== null) return
+        terminatedByCaller = true
         try {
           child.kill('SIGTERM')
         } catch {
@@ -389,6 +421,10 @@ export function createRealSubprocess(options = {}) {
 
       /** @type {{ child: import('node:child_process').ChildProcess, done: Promise<unknown>, forceKill: () => void }} */
       let entry
+      /** @type {(error: Error) => void} */
+      let onError
+      /** @type {(exitCode: number | null, termSignal: string | null) => void} */
+      let onClose
 
       const cleanupListeners = () => {
         settled = true
@@ -396,11 +432,14 @@ export function createRealSubprocess(options = {}) {
         signal?.removeEventListener('abort', terminate)
         child.stdout?.off('data', onStdout)
         child.stderr?.off('data', onStderr)
+        if (onError) child.off('error', onError)
+        if (onClose) child.off('close', onClose)
         if (entry) active.delete(entry)
       }
 
       const done = new Promise((resolve, reject) => {
-        child.once('error', (error) => {
+        onError = (error) => {
+          if (settled) return
           cleanupListeners()
           executionRecords.push(summarizeSubprocessExecution({
             index: callIndex,
@@ -410,13 +449,19 @@ export function createRealSubprocess(options = {}) {
             exitCode: null,
             signal: null,
             spawnError: true,
+            spawnErrorCode: typeof /** @type {{ code?: unknown }} */ (error)?.code === 'string'
+              ? /** @type {{ code: string }} */ (error).code
+              : null,
+            terminated: terminatedByCaller,
             stdout: '',
+            stderr: '',
             stdoutTruncated: stdoutLossy,
             stderrTruncated: stderrLossy,
           }))
           reject(error)
-        })
-        child.once('close', (exitCode, termSignal) => {
+        }
+        onClose = (exitCode, termSignal) => {
+          if (settled) return
           cleanupListeners()
           executionRecords.push(summarizeSubprocessExecution({
             index: callIndex,
@@ -426,12 +471,16 @@ export function createRealSubprocess(options = {}) {
             exitCode,
             signal: termSignal,
             spawnError: false,
+            terminated: terminatedByCaller,
             stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+            stderr: Buffer.concat(stderrChunks).toString('utf8'),
             stdoutTruncated: stdoutLossy,
             stderrTruncated: stderrLossy,
           }))
           resolve({ exitCode, signal: termSignal })
-        })
+        }
+        child.once('error', onError)
+        child.once('close', onClose)
       })
 
       entry = { child, done, forceKill }
