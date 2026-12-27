@@ -1579,3 +1579,432 @@ test('R03-01 incomplete error/success JSON envelopes never override SSH failures
     assert.equal(r5.error.code, ErrorCodes.INVALID_ARGUMENT)
   }
 })
+
+test('SSH-ERR-01 lab ForceCommand sample (exit 64, empty stdout, FH_LAB_POLICY_DENIED) maps conservatively to REMOTE_COMMAND_FAILED instead of INVALID_ARGUMENT', async () => {
+  const subprocess = createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: '',
+    stderr: 'FH_LAB_POLICY_DENIED\n',
+  }))
+  const res = await createRegistry([sshServer()], subprocess).runtimeStatus('edge-1', signal)
+  assert.equal(res.success, false)
+  assert.equal(res.server_id, 'edge-1')
+  assert.equal(res.error.code, 'REMOTE_COMMAND_FAILED')
+  assert.notEqual(res.error.code, ErrorCodes.INVALID_ARGUMENT)
+  assert.notEqual(res.error.code, ErrorCodes.COMMAND_NOT_ALLOWED)
+  assert.equal(/valid JSON/i.test(res.error.message), false)
+  assert.equal(res.error.message.includes('FH_LAB_POLICY_DENIED'), false)
+  assert.match(res.error.message, /without returning a valid business response/i)
+})
+
+test('SSH-ERR-02 exit 64 with empty stdout and generic unknown stderr never maps to COMMAND_NOT_ALLOWED', async () => {
+  const subprocess = createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: '',
+    stderr: 'some unexpected wrapper failure on host-secret.internal\n',
+  }))
+  const res = await createRegistry([sshServer()], subprocess).configShow('edge-1', signal)
+  assert.equal(res.success, false)
+  assert.equal(res.error.code, 'REMOTE_COMMAND_FAILED')
+  assert.notEqual(res.error.code, ErrorCodes.COMMAND_NOT_ALLOWED)
+  assert.equal(res.error.message.includes('host-secret.internal'), false)
+})
+
+test('SSH-ERR-03 other non-zero exit codes with empty stdout and empty stderr return REMOTE_COMMAND_FAILED', async () => {
+  for (const exitCode of [1, 2, 13, 42, 77]) {
+    const subprocess = createSshSubprocess(() => ({
+      exitCode,
+      stdout: '',
+      stderr: '',
+    }))
+    const res = await createRegistry([sshServer()], subprocess).siteList('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, 'REMOTE_COMMAND_FAILED', `exitCode ${exitCode} with empty stdout/stderr must map to REMOTE_COMMAND_FAILED`)
+    assert.equal(/valid JSON/i.test(res.error.message), false)
+  }
+})
+
+test('SSH-ERR-04 non-zero exit with whitespace-only stdout matches empty stdout handling', async () => {
+  for (const blankStdout of ['   ', '\n\r\n', ' \t \n ']) {
+    const subprocess = createSshSubprocess(() => ({
+      exitCode: 64,
+      stdout: blankStdout,
+      stderr: 'FH_LAB_POLICY_DENIED\n',
+    }))
+    const res = await createRegistry([sshServer()], subprocess).certList('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, 'REMOTE_COMMAND_FAILED')
+  }
+
+  // Whitespace-only stdout with explicit controlled policy marker still maps to COMMAND_NOT_ALLOWED.
+  const policySub = createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: ' \n\t ',
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n',
+  }))
+  const policyRes = await createRegistry([sshServer()], policySub).certList('edge-1', signal)
+  assert.equal(policyRes.success, false)
+  assert.equal(policyRes.error.code, ErrorCodes.COMMAND_NOT_ALLOWED)
+})
+
+test('SSH-ERR-05 non-empty invalid JSON stays INVALID_ARGUMENT while empty stdout non-zero exit maps to REMOTE_COMMAND_FAILED', async () => {
+  const nonEmptyInvalid = createSshSubprocess(() => ({
+    exitCode: 1,
+    stdout: '{not valid json',
+    stderr: '',
+  }))
+  const resInvalid = await createRegistry([sshServer()], nonEmptyInvalid).serviceStatus('edge-1', signal)
+  assert.equal(resInvalid.success, false)
+  assert.equal(resInvalid.error.code, ErrorCodes.INVALID_ARGUMENT)
+
+  // Even when stderr carries a policy marker, non-empty malformed stdout stays INVALID_ARGUMENT.
+  const nonEmptyWithMarker = createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: 'partial-cli-output',
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n',
+  }))
+  const resMixed = await createRegistry([sshServer()], nonEmptyWithMarker).serviceStatus('edge-1', signal)
+  assert.equal(resMixed.success, false)
+  assert.equal(resMixed.error.code, ErrorCodes.INVALID_ARGUMENT)
+
+  // Zero exit with empty stdout stays INVALID_ARGUMENT (expected JSON on success).
+  const zeroEmpty = createSshSubprocess(() => ({
+    exitCode: 0,
+    stdout: '',
+    stderr: '',
+  }))
+  const resZeroEmpty = await createRegistry([sshServer()], zeroEmpty).serviceStatus('edge-1', signal)
+  assert.equal(resZeroEmpty.success, false)
+  assert.equal(resZeroEmpty.error.code, ErrorCodes.INVALID_ARGUMENT)
+
+  // Non-zero exit with empty stdout maps to REMOTE_COMMAND_FAILED.
+  const nonZeroEmpty = createSshSubprocess(() => ({
+    exitCode: 1,
+    stdout: '',
+    stderr: '',
+  }))
+  const resEmpty = await createRegistry([sshServer()], nonZeroEmpty).serviceStatus('edge-1', signal)
+  assert.equal(resEmpty.success, false)
+  assert.equal(resEmpty.error.code, 'REMOTE_COMMAND_FAILED')
+})
+
+test('SSH-ERR-06 controlled policy denial marker requires exact match and rejects substrings, spoofed affixes, generic denied text, and file permission errors', async () => {
+  const validMarkers = [
+    'FAST_HTTPS_SSH_POLICY_DENIED\n',
+    '\r\nFAST_HTTPS_SSH_POLICY_DENIED: COMMAND_NOT_ALLOWED\r\n',
+    'ForceCommand: command not allowed\n',
+    'SSH ForceCommand: command not allowed.\n',
+    'restricted shell: command not allowed\n',
+    'Command rejected by SSH execution policy.\n',
+    'Command rejected by ForceCommand\n',
+  ]
+  for (const stderr of validMarkers) {
+    const res = await createRegistry([sshServer()], createSshSubprocess(() => ({
+      exitCode: 1,
+      stdout: '',
+      stderr,
+    }))).configShow('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, ErrorCodes.COMMAND_NOT_ALLOWED, `expected COMMAND_NOT_ALLOWED for marker: ${JSON.stringify(stderr)}`)
+    assert.match(res.error.message, /execution policy/i)
+    assert.match(res.error.message, /do not retry/i)
+  }
+
+  // Must NOT match substrings, spoofed affixes, similar strings, or broad words.
+  const rejectedNonPolicy = [
+    'FH_LAB_POLICY_DENIED\n',
+    'MY_FAST_HTTPS_SSH_POLICY_DENIED\n',
+    'FAST_HTTPS_SSH_POLICY_DENIED_EXTRA\n',
+    'prefix FAST_HTTPS_SSH_POLICY_DENIED\n',
+    'FAST_HTTPS_SSH_POLICY_DENIED trailing text\n',
+    'FAST_HTTPS_SSH_POLICY_DENIED: \n',
+    'denied\n',
+    'access denied\n',
+    'command denied\n',
+    'not allowed\n',
+    'error: command not allowed\n',
+    'error: something failed\n',
+  ]
+  for (const stderr of rejectedNonPolicy) {
+    const res = await createRegistry([sshServer()], createSshSubprocess(() => ({
+      exitCode: 64,
+      stdout: '',
+      stderr,
+    }))).configShow('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, 'REMOTE_COMMAND_FAILED', `must NOT classify as COMMAND_NOT_ALLOWED: ${JSON.stringify(stderr)}`)
+  }
+
+  // Regular file permission errors must stay PERMISSION_DENIED, never COMMAND_NOT_ALLOWED.
+  const filePermRes = await createRegistry([sshServer()], createSshSubprocess(() => ({
+    exitCode: 1,
+    stdout: '',
+    stderr: 'open /etc/fast-https/cert/localhost.pem: permission denied\n',
+  }))).configShow('edge-1', signal)
+  assert.equal(filePermRes.success, false)
+  assert.equal(filePermRes.error.code, ErrorCodes.PERMISSION_DENIED)
+  assert.equal(filePermRes.error.message.includes('/etc/fast-https/cert/localhost.pem'), false)
+})
+
+test('SSH-ERR-07 valid CONFIG_INVALID business envelope takes precedence over policy-denial text in stderr', async () => {
+  const subprocess = createSshSubprocess(() => ({
+    exitCode: 5,
+    stdout: JSON.stringify({
+      ok: false,
+      command: 'config.validate',
+      request_id: null,
+      error: { code: 'CONFIG_INVALID', message: 'invalid listen directive', details: [] },
+    }),
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\nForceCommand: command not allowed\n',
+  }))
+  const res = await createRegistry([sshServer()], subprocess).configTest('edge-1', signal)
+  assert.equal(res.success, false)
+  assert.equal(res.error.code, 'CONFIG_INVALID')
+  assert.match(res.error.message, /invalid listen directive/)
+})
+
+test('SSH-ERR-08 valid NOT_FOUND, PERMISSION_DENIED, and other official CLI business errors remain intact', async () => {
+  for (const [exitCode, code] of [[9, 'NOT_FOUND'], [3, 'PERMISSION_DENIED'], [4, 'SERVICE_UNREACHABLE'], [11, 'NOT_SUPPORTED']]) {
+    const subprocess = createSshSubprocess(() => ({
+      exitCode,
+      stdout: JSON.stringify({
+        ok: false,
+        command: 'runtime.status',
+        request_id: null,
+        error: { code, message: `official ${code} message`, details: [] },
+      }),
+      stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n',
+    }))
+    const res = await createRegistry([sshServer()], subprocess).runtimeStatus('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, code)
+    assert.match(res.error.message, new RegExp(code))
+  }
+})
+
+test('SSH-ERR-09 valid success JSON with warning or policy-denial text in stderr still succeeds', async () => {
+  const subprocess = createSshSubprocess(() => ({
+    exitCode: 0,
+    stdout: JSON.stringify({
+      ok: true,
+      command: 'service.status',
+      request_id: null,
+      data: {
+        status: 'stopped',
+        note: 'FAST_HTTPS_SSH_POLICY_DENIED text inside business payload',
+        observed_at: '2026-12-27T00:00:00Z',
+        source: 'pid_file+port_probe',
+        ports: [],
+      },
+      warnings: [],
+    }),
+    stderr: 'WARNING: FAST_HTTPS_SSH_POLICY_DENIED\nFAST_HTTPS_SSH_POLICY_DENIED\n',
+  }))
+  const res = await createRegistry([sshServer()], subprocess).serviceStatus('edge-1', signal)
+  assert.equal(res.success, true)
+  assert.equal(res.data.status, 'stopped')
+  assert.equal(res.data.note, 'FAST_HTTPS_SSH_POLICY_DENIED text inside business payload')
+})
+
+test('SSH-ERR-10 local mode never triggers SSH policy-denial or REMOTE_COMMAND_FAILED classification', async () => {
+  const localServer = {
+    id: 'local-1',
+    label: 'Local Target',
+    mode: 'local',
+    cliPath: '/usr/bin/fast-https',
+    allow: { read: true, writeConfig: false, lifecycle: false },
+  }
+  for (const stderr of ['FAST_HTTPS_SSH_POLICY_DENIED\n', 'FH_LAB_POLICY_DENIED\n', '']) {
+    const subprocess = createSshSubprocess(() => ({
+      exitCode: 64,
+      stdout: '',
+      stderr,
+    }))
+    const res = await createRegistry([localServer], subprocess).runtimeStatus('local-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, ErrorCodes.INVALID_ARGUMENT)
+    assert.notEqual(res.error.code, ErrorCodes.COMMAND_NOT_ALLOWED)
+    assert.notEqual(res.error.code, 'REMOTE_COMMAND_FAILED')
+  }
+})
+
+test('SSH-ERR-11 existing 255, 126, and 127 SSH classifications stay backward-compatible even if stderr contains policy text', async () => {
+  const cases = [
+    { exitCode: 255, stderr: 'Host key verification failed.\nFAST_HTTPS_SSH_POLICY_DENIED\n', expected: ErrorCodes.CONNECTION_FAILED },
+    { exitCode: 255, stderr: 'Permission denied (publickey).\nFAST_HTTPS_SSH_POLICY_DENIED\n', expected: ErrorCodes.PERMISSION_DENIED },
+    { exitCode: 127, stderr: 'bash: fast-https: command not found\nFAST_HTTPS_SSH_POLICY_DENIED\n', expected: 'CLI_NOT_FOUND' },
+    { exitCode: 126, stderr: 'bash: /usr/bin/fast-https: Permission denied\nFAST_HTTPS_SSH_POLICY_DENIED\n', expected: ErrorCodes.PERMISSION_DENIED },
+  ]
+  for (const item of cases) {
+    const res = await createRegistry([sshServer()], createSshSubprocess(() => ({
+      exitCode: item.exitCode,
+      stdout: '',
+      stderr: item.stderr,
+    }))).serviceStatus('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, item.expected)
+  }
+})
+
+test('SSH-ERR-12 timeout, abort, stdout truncation, and stderr truncation preserve existing priorities', { timeout: 5000 }, async () => {
+  // 1. Pre-aborted signal -> AbortError with zero spawns.
+  const preAborted = new AbortController()
+  preAborted.abort('secret-abort-reason')
+  const abortSub = createSshSubprocess(() => assert.fail('must not spawn'))
+  await assert.rejects(
+    () => createRegistry([sshServer()], abortSub).configShow('edge-1', preAborted.signal),
+    (error) => error instanceof Error && error.name === 'AbortError' && !error.message.includes('secret-abort-reason'),
+  )
+  assert.equal(abortSub.calls.length, 0)
+
+  // 2. Overall timeout -> OPERATION_TIMEOUT.
+  const timeoutSub = createSshSubprocess(() => ({ hang: true }))
+  const timeoutRes = await createRegistry([sshServer()], timeoutSub, { commandTimeoutSecs: 0.015 }).configShow('edge-1', signal)
+  assert.equal(timeoutRes.success, false)
+  assert.equal(timeoutRes.error.code, ErrorCodes.OPERATION_TIMEOUT)
+
+  // 3. Truncated stdout -> INVALID_ARGUMENT even if stderr has policy marker.
+  const truncOutSub = createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: '{"ok":false',
+    stdoutLossy: true,
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n',
+  }))
+  const truncOutRes = await createRegistry([sshServer()], truncOutSub).configShow('edge-1', signal)
+  assert.equal(truncOutRes.success, false)
+  assert.equal(truncOutRes.error.code, ErrorCodes.INVALID_ARGUMENT)
+
+  // 4. Signal termination (exitCode < 0) never classifies as COMMAND_NOT_ALLOWED.
+  const signalTermSub = createSshSubprocess(() => ({
+    exitCode: -1,
+    stdout: '',
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n',
+  }))
+  const signalTermRes = await createRegistry([sshServer()], signalTermSub).configShow('edge-1', signal)
+  assert.equal(signalTermRes.success, false)
+  assert.equal(signalTermRes.error.code, 'REMOTE_COMMAND_FAILED')
+})
+
+test('SSH-ERR-13 truncated stderr is never trusted as a complete policy-denial marker and never leaks raw tail', async () => {
+  const truncPolicySub = createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: '',
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\nSECRET_TAIL_998877',
+    stderrLossy: true,
+  }))
+  const res = await createRegistry([sshServer()], truncPolicySub).configShow('edge-1', signal)
+  assert.equal(res.success, false)
+  assert.equal(res.error.code, 'REMOTE_COMMAND_FAILED')
+  assert.notEqual(res.error.code, ErrorCodes.COMMAND_NOT_ALLOWED)
+  assert.match(res.error.message, /truncated and omitted/i)
+  assert.equal(JSON.stringify(res).includes('SECRET_TAIL_998877'), false)
+  assert.equal(JSON.stringify(res).includes('FAST_HTTPS_SSH_POLICY_DENIED'), false)
+})
+
+test('SSH-ERR-14 sensitive details, paths, tokens, and other server info never leak through policy or remote command failures', async () => {
+  const sensitiveServer = sshServer({
+    id: 'edge-alpha',
+    ssh: {
+      host: '192.0.2.55',
+      port: 22229,
+      user: 'ops-secret-user',
+      privateKeyPath: '/isolated/secret-dir/alpha_ed25519',
+      knownHostsFile: '/isolated/secret-dir/alpha_known_hosts',
+    },
+  })
+  const otherServer = sshServer({
+    id: 'edge-beta-hidden',
+    allow: { read: false, writeConfig: false, lifecycle: false },
+  })
+
+  for (const stderr of [
+    'FAST_HTTPS_SSH_POLICY_DENIED\n/isolated/secret-dir/alpha_ed25519 Bearer tok_secret_123\n',
+    'FH_LAB_POLICY_DENIED /isolated/secret-dir/alpha_known_hosts ops-secret-user@192.0.2.55\n',
+  ]) {
+    const ctx = mountPlugin([sensitiveServer, otherServer], createSshSubprocess(() => ({
+      exitCode: 64,
+      stdout: '',
+      stderr,
+    })))
+    try {
+      const tool = ctx.registered.get('fast_https_config')
+      const res = await tool.execute({ action: 'show', server: 'edge-alpha' }, { signal })
+      const rendered = tool.output.render({ action: 'show', server: 'edge-alpha' }, res)[0].text
+      const combined = `${JSON.stringify(res)}\n${rendered}`
+      for (const secret of [
+        '/isolated/secret-dir/alpha_ed25519',
+        '/isolated/secret-dir/alpha_known_hosts',
+        'ops-secret-user',
+        '192.0.2.55',
+        '22229',
+        'tok_secret_123',
+        'edge-beta-hidden',
+        'FH_LAB_POLICY_DENIED',
+        'FAST_HTTPS_SSH_POLICY_DENIED',
+      ]) {
+        assert.equal(combined.includes(secret), false, `output must not leak ${secret}`)
+      }
+    } finally {
+      ctx.teardown()
+    }
+  }
+})
+
+test('SSH-ERR-15 full apply -> execute -> output.render boundary preserves error code, server_id, untrusted tag, and safe guidance', async () => {
+  // 1. Controlled policy denial -> COMMAND_NOT_ALLOWED
+  const ctxPolicy = mountPlugin([sshServer({ id: 'ssh-edge' })], createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: '',
+    stderr: 'FAST_HTTPS_SSH_POLICY_DENIED: READONLY_WHITELIST\n',
+  })))
+  try {
+    const tool = ctxPolicy.registered.get('fast_https_site')
+    const res = await tool.execute({ action: 'list', server: 'ssh-edge' }, { signal })
+    const rendered = tool.output.render({ action: 'list', server: 'ssh-edge' }, res)[0].text
+    assert.equal(res.success, false)
+    assert.equal(res.server_id, 'ssh-edge')
+    assert.equal(res.untrusted, true)
+    assert.equal(res.error.code, ErrorCodes.COMMAND_NOT_ALLOWED)
+    assert.match(rendered, /\[untrusted data\]/)
+    assert.match(rendered, /ssh-edge: COMMAND_NOT_ALLOWED/)
+    assert.match(rendered, /execution policy/i)
+    assert.match(rendered, /do not retry/i)
+  } finally {
+    ctxPolicy.teardown()
+  }
+
+  // 2. Unclassified remote command failure -> REMOTE_COMMAND_FAILED
+  const ctxGeneric = mountPlugin([sshServer({ id: 'ssh-edge' })], createSshSubprocess(() => ({
+    exitCode: 64,
+    stdout: '',
+    stderr: 'FH_LAB_POLICY_DENIED\n',
+  })))
+  try {
+    const tool = ctxGeneric.registered.get('fast_https_runtime')
+    const res = await tool.execute({ action: 'status', server: 'ssh-edge' }, { signal })
+    const rendered = tool.output.render({ action: 'status', server: 'ssh-edge' }, res)[0].text
+    assert.equal(res.success, false)
+    assert.equal(res.server_id, 'ssh-edge')
+    assert.equal(res.untrusted, true)
+    assert.equal(res.error.code, 'REMOTE_COMMAND_FAILED')
+    assert.match(rendered, /\[untrusted data\]/)
+    assert.match(rendered, /ssh-edge: REMOTE_COMMAND_FAILED/)
+    assert.match(rendered, /without returning a valid business response/i)
+  } finally {
+    ctxGeneric.teardown()
+  }
+})
+
+test('SSH-ERR-16 deterministic policy denial and remote command failure trigger zero internal retries', async () => {
+  for (const stderr of ['FAST_HTTPS_SSH_POLICY_DENIED\n', 'FH_LAB_POLICY_DENIED\n']) {
+    const subprocess = createSshSubprocess(() => ({
+      exitCode: 64,
+      stdout: '',
+      stderr,
+    }))
+    const res = await createRegistry([sshServer()], subprocess).certList('edge-1', signal)
+    assert.equal(res.success, false)
+    assert.equal(subprocess.calls.length, 1, 'plugin must execute SSH subprocess exactly once without internal retries')
+    assert.equal(subprocess.resolved.length, 1)
+  }
+})
