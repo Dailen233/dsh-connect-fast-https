@@ -13,6 +13,7 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { BUNDLED_SKILL_NAMES, parseSkillMarkdown } from '../lib/skills.js'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const problems = []
@@ -94,19 +95,16 @@ function javascriptFiles(dir, prefix) {
   return files
 }
 
-const skills = [
-  'fast-https-overview',
-  'fast-https-service',
-  'fast-https-config',
-  'fast-https-site-cert',
-  'fast-https-logs',
-  'fast-https-diagnose',
-]
-for (const skill of skills) {
+const seenSkillNames = new Set()
+for (const skill of BUNDLED_SKILL_NAMES) {
+  const skillPath = join(root, 'skills', skill, 'SKILL.md')
   try {
-    statSync(join(root, 'skills', skill, 'SKILL.md'))
-  } catch {
-    fail(`skills/${skill}/SKILL.md is missing`)
+    const raw = readFileSync(skillPath, 'utf8')
+    const parsed = parseSkillMarkdown(raw, { expectedName: skill, filePath: `skills/${skill}/SKILL.md` })
+    if (seenSkillNames.has(parsed.name)) fail(`duplicate skill name: ${parsed.name}`)
+    seenSkillNames.add(parsed.name)
+  } catch (error) {
+    fail(error.code === 'ENOENT' ? `skills/${skill}/SKILL.md is missing` : error.message)
   }
 }
 

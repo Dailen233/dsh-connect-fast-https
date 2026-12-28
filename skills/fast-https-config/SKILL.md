@@ -1,3 +1,8 @@
+---
+name: fast-https-config
+description: Fast-Https 指定服务器配置查看与校验只读指引。用户要求校验配置、查看脱敏配置或讨论变更影响时加载；不落盘修改，遇配置校验与证书权限冲突时不臆断文件存在。
+---
+
 # fast-https 配置
 
 ## 功能描述

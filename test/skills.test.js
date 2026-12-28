@@ -1,0 +1,484 @@
+/**
+ * Regression tests for bundled Fast-Https skill metadata and DSH host
+ * `ctx.skills` registration / lifecycle / graceful degradation.
+ *
+ * Note: Mock and local Cordis context tests verify plugin contract compliance
+ * offline; actual session `available_skills` discovery still requires a real
+ * DSH host acceptance run.
+ */
+
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { Context, Service } from '@deepseek-ai/cordis'
+import { apply, Config, inject, name as pluginName } from '../index.js'
+
+const EXPECTED_SKILLS = [
+  'fast-https-overview',
+  'fast-https-service',
+  'fast-https-config',
+  'fast-https-site-cert',
+  'fast-https-logs',
+  'fast-https-diagnose',
+]
+
+const EXPECTED_TOOLS = [
+  'fast_https_cert',
+  'fast_https_config',
+  'fast_https_runtime',
+  'fast_https_server',
+  'fast_https_service',
+  'fast_https_site',
+]
+
+const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+function readRawSkill(skillName) {
+  return readFileSync(new URL(`../skills/${skillName}/SKILL.md`, import.meta.url), 'utf8')
+}
+
+function parseFrontmatterForTest(raw) {
+  const match = raw.replace(/^\uFEFF/, '').match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/)
+  if (!match) return null
+  const fields = {}
+  for (const line of match[1].split(/\r?\n/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const idx = trimmed.indexOf(':')
+    if (idx <= 0) return null
+    const key = trimmed.slice(0, idx).trim()
+    const value = trimmed.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '')
+    fields[key] = value
+  }
+  return { fields, body: match[2] }
+}
+
+/**
+ * In-memory stub implementing DSH's `SkillRegistry` provider contract
+ * (`registerProvider`), plus Cordis-like `tools`, `inject`, and `effect`.
+ */
+function createHostStub({ withSkills = true, providerMode = true, strictDuplicate = true } = {}) {
+  const tools = new Map()
+  const providers = new Map()
+  const runtimeSkills = new Map()
+  const effects = []
+  const logs = { info: [], warn: [], error: [] }
+
+  const skillsService = withSkills
+    ? (providerMode
+        ? {
+            registerProvider(factory) {
+              const controller = new AbortController()
+              const provider = factory({
+                signal: controller.signal,
+                invalidate() {},
+              })
+              if (strictDuplicate && providers.has(provider.name)) {
+                throw new Error(`a skill provider named "${provider.name}" is already registered`)
+              }
+              providers.set(provider.name, { provider, controller })
+              return () => {
+                controller.abort()
+                if (providers.get(provider.name)?.provider === provider) {
+                  providers.delete(provider.name)
+                }
+              }
+            },
+          }
+        : {
+            register(definition) {
+              if (runtimeSkills.has(definition.name)) {
+                logs.warn.push(`duplicate runtime skill ${definition.name}`)
+                return () => {}
+              }
+              runtimeSkills.set(definition.name, definition)
+              return () => {
+                if (runtimeSkills.get(definition.name) === definition) {
+                  runtimeSkills.delete(definition.name)
+                }
+              }
+            },
+          })
+    : undefined
+
+  const baseCtx = {
+    tools: {
+      register(definition) {
+        if (tools.has(definition.name)) throw new Error(`duplicate tool ${definition.name}`)
+        tools.set(definition.name, definition)
+        return () => tools.delete(definition.name)
+      },
+    },
+    effect(factory) {
+      const dispose = factory()
+      if (typeof dispose === 'function') effects.push(dispose)
+      return dispose
+    },
+    get(service) {
+      if (service === 'skills') return skillsService
+      return undefined
+    },
+    logger() {
+      return {
+        info(msg) { logs.info.push(String(msg)) },
+        warn(msg) { logs.warn.push(String(msg)) },
+        error(msg) { logs.error.push(String(msg)) },
+      }
+    },
+    inject(deps, callback) {
+      if (deps.includes('skills') && !skillsService) return () => {}
+      const childCtx = {
+        ...baseCtx,
+        skills: skillsService,
+      }
+      const res = callback(childCtx)
+      if (typeof res === 'function') effects.push(res)
+      return res
+    },
+  }
+
+  async function listSkills(options) {
+    if (providerMode) {
+      const out = []
+      for (const { provider } of providers.values()) {
+        const result = await provider.list(options)
+        const candidates = Array.isArray(result) ? result : result.candidates
+        out.push(...candidates)
+      }
+      return out
+    }
+    return [...runtimeSkills.values()]
+  }
+
+  async function getSkill(skillName, options) {
+    if (providerMode) {
+      for (const { provider } of providers.values()) {
+        const result = await provider.list(options)
+        const candidates = Array.isArray(result) ? result : result.candidates
+        const candidate = candidates.find((entry) => entry.name === skillName)
+        if (candidate) return provider.get(candidate, options)
+      }
+      return null
+    }
+    return runtimeSkills.get(skillName) ?? null
+  }
+
+  function teardown() {
+    while (effects.length > 0) {
+      const dispose = effects.pop()
+      dispose()
+    }
+  }
+
+  return {
+    ctx: baseCtx,
+    tools,
+    providers,
+    runtimeSkills,
+    logs,
+    listSkills,
+    getSkill,
+    teardown,
+  }
+}
+
+test('SKREG-01 all 6 bundled SKILL.md files carry valid unique YAML frontmatter', () => {
+  const seenNames = new Set()
+  for (const expectedName of EXPECTED_SKILLS) {
+    const raw = readRawSkill(expectedName)
+    const parsed = parseFrontmatterForTest(raw)
+    assert.ok(parsed, `skills/${expectedName}/SKILL.md must begin with valid YAML frontmatter`)
+    assert.equal(parsed.fields.name, expectedName, `frontmatter name must match directory ${expectedName}`)
+    assert.match(parsed.fields.name, SKILL_NAME_RE)
+    assert.equal(seenNames.has(parsed.fields.name), false, `duplicate skill name: ${parsed.fields.name}`)
+    seenNames.add(parsed.fields.name)
+
+    assert.equal(typeof parsed.fields.description, 'string')
+    assert.ok(parsed.fields.description.length >= 16, `${expectedName} description is too short`)
+    assert.ok(parsed.fields.description.length <= 500, `${expectedName} description exceeds DSH 500-char catalog limit`)
+    assert.match(parsed.body.trim(), /^# fast-https /, `${expectedName} body must retain original Chinese heading`)
+  }
+  assert.equal(seenNames.size, 6)
+})
+
+test('SKREG-02 plugin keeps inject=["tools"] and registers all 6 skills via ctx.skills.registerProvider', async () => {
+  assert.equal(pluginName, 'dsh-connect-fast-https')
+  assert.deepEqual(inject, ['tools'])
+
+  const host = createHostStub({ withSkills: true, providerMode: true })
+  apply(host.ctx, Config({ servers: [] }))
+
+  assert.deepEqual([...host.tools.keys()].sort(), EXPECTED_TOOLS)
+  assert.equal(host.providers.size, 1, 'plugin must register one skill provider on ctx.skills')
+  assert.ok(host.providers.has('dsh-connect-fast-https'))
+
+  const candidates = await host.listSkills()
+  assert.deepEqual(
+    candidates.map((c) => c.name).sort(),
+    [...EXPECTED_SKILLS].sort(),
+  )
+
+  for (const candidate of candidates) {
+    assert.equal(candidate.provider, 'dsh-connect-fast-https')
+    assert.equal(candidate.source, 'bundled')
+    assert.equal(candidate.rank, 600)
+    assert.deepEqual(candidate.invocation, { modelInvocable: true, userInvocable: true })
+    assert.equal(candidate.resourceBase, undefined, 'self-contained skills must omit resourceBase for host-locked usable() compatibility')
+
+    const loaded = await host.getSkill(candidate.name)
+    assert.ok(loaded, `provider.get must resolve ${candidate.name}`)
+    assert.equal(loaded.name, candidate.name)
+    assert.equal(loaded.description, candidate.description)
+    assert.equal(loaded.resourceBase, undefined)
+    assert.doesNotMatch(loaded.content, /^---\r?\n/, 'loaded skill content must strip YAML frontmatter')
+    assert.match(loaded.content.trim(), /^# fast-https /)
+  }
+
+  host.teardown()
+  assert.equal(host.tools.size, 0)
+  assert.equal(host.providers.size, 0)
+  assert.deepEqual(await host.listSkills(), [])
+})
+
+test('SKREG-03 unload cleans up all tools and skills and reload re-registers without duplicates', async () => {
+  const host = createHostStub({ withSkills: true, providerMode: true })
+  const config = Config({ servers: [] })
+
+  apply(host.ctx, config)
+  assert.equal(host.tools.size, 6)
+  assert.equal((await host.listSkills()).length, 6)
+
+  host.teardown()
+  assert.equal(host.tools.size, 0)
+  assert.equal(host.providers.size, 0)
+  assert.equal((await host.listSkills()).length, 0)
+
+  // Reloading in the same host registry must succeed with zero duplicates.
+  apply(host.ctx, config)
+  assert.equal(host.tools.size, 6)
+  assert.equal(host.providers.size, 1)
+  assert.equal((await host.listSkills()).length, 6)
+
+  host.teardown()
+  assert.equal(host.tools.size, 0)
+  assert.equal(host.providers.size, 0)
+})
+
+test('SKREG-04 runtime register() fallback registers and disposes all 6 skills cleanly', async () => {
+  const host = createHostStub({ withSkills: true, providerMode: false })
+  apply(host.ctx, Config({ servers: [] }))
+
+  assert.equal(host.tools.size, 6)
+  assert.deepEqual(
+    (await host.listSkills()).map((s) => s.name).sort(),
+    [...EXPECTED_SKILLS].sort(),
+  )
+
+  const overview = await host.getSkill('fast-https-overview')
+  assert.ok(overview)
+  assert.equal(overview.resourceBase, undefined)
+  assert.doesNotMatch(overview.content, /^---\r?\n/)
+
+  host.teardown()
+  assert.equal(host.tools.size, 0)
+  assert.equal(host.runtimeSkills.size, 0)
+})
+
+test('SKREG-05 missing ctx.skills degrades gracefully while keeping all 6 tools active', async () => {
+  const host = createHostStub({ withSkills: false })
+  apply(host.ctx, Config({ servers: [] }))
+
+  assert.deepEqual([...host.tools.keys()].sort(), EXPECTED_TOOLS)
+  assert.equal(host.providers.size, 0)
+  const listTool = host.tools.get('fast_https_server')
+  const res = await listTool.execute({ action: 'list' }, { signal: new AbortController().signal })
+  assert.equal(res.success, true)
+  assert.deepEqual(res.data.servers, [])
+
+  host.teardown()
+  assert.equal(host.tools.size, 0)
+})
+
+test('SKREG-06 duplicate registration on the same skills registry is guarded and does not break active registration', async () => {
+  const { registerSkills } = await import('../lib/skills.js')
+  const host = createHostStub({ withSkills: true, providerMode: true, strictDuplicate: false })
+  const skillsService = host.ctx.get('skills')
+  const warnings = []
+  const logger = { info() {}, warn(msg) { warnings.push(String(msg)) }, error() {} }
+
+  const disposeFirst = registerSkills(skillsService, { logger })
+  assert.equal(host.providers.size, 1)
+
+  // Second registration before first is disposed must be ignored, not duplicated.
+  const disposeSecond = registerSkills(skillsService, { logger })
+  assert.equal(host.providers.size, 1)
+  assert.equal(warnings.length, 1)
+
+  // Disposing the ignored second registration must not tear down the active first one.
+  disposeSecond()
+  assert.equal(host.providers.size, 1)
+  assert.equal((await host.listSkills()).length, 6)
+
+  // Disposing the original registration cleans up completely, enabling clean reload.
+  disposeFirst()
+  assert.equal(host.providers.size, 0)
+
+  const disposeReloaded = registerSkills(skillsService, { logger })
+  assert.equal(host.providers.size, 1)
+  assert.equal((await host.listSkills()).length, 6)
+  disposeReloaded()
+  assert.equal(host.providers.size, 0)
+})
+
+test('SKREG-07 real Cordis Context mounts, unloads, reloads and handles late skills service attachment', async () => {
+  const root = new Context()
+  const registeredTools = new Map()
+  const providers = new Map()
+
+  class MockToolsService extends Service {
+    constructor(ctx) {
+      super(ctx, 'tools', true)
+    }
+    register(definition) {
+      if (registeredTools.has(definition.name)) throw new Error(`duplicate tool ${definition.name}`)
+      registeredTools.set(definition.name, definition)
+      return () => registeredTools.delete(definition.name)
+    }
+  }
+
+  class MockSkillsService extends Service {
+    constructor(ctx) {
+      super(ctx, 'skills', true)
+    }
+    registerProvider(factory) {
+      const controller = new AbortController()
+      const provider = factory({ signal: controller.signal, invalidate() {} })
+      if (providers.has(provider.name)) {
+        throw new Error(`a skill provider named "${provider.name}" is already registered`)
+      }
+      providers.set(provider.name, { provider, controller })
+      return () => {
+        controller.abort()
+        if (providers.get(provider.name)?.provider === provider) providers.delete(provider.name)
+      }
+    }
+  }
+
+  root.provide('logger')
+  root.set('logger', () => ({ info() {}, warn() {}, error() {} }))
+  root.plugin(MockToolsService)
+  await new Promise((resolve) => setTimeout(resolve, 15))
+
+  // Mount plugin BEFORE skills service is provided: tools must mount immediately.
+  const pluginDef = { name: pluginName, inject, apply }
+  const fork = root.plugin(pluginDef, Config({ servers: [] }))
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.deepEqual([...registeredTools.keys()].sort(), EXPECTED_TOOLS)
+  assert.equal(providers.size, 0)
+
+  // Provide skills service later: optional ctx.inject(['skills']) must attach skills automatically.
+  const skillsFork = root.plugin(MockSkillsService)
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(providers.size, 1, 'late-mounted skills service must trigger bundled skill registration')
+  const listed = await providers.get('dsh-connect-fast-https').provider.list()
+  assert.equal(listed.candidates.length, 6)
+
+  // Dispose plugin fork: both tools and skills must be removed.
+  await fork.dispose()
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(registeredTools.size, 0)
+  assert.equal(providers.size, 0)
+
+  // Reload plugin fork: both tools and skills must come back cleanly.
+  const fork2 = root.plugin(pluginDef, Config({ servers: [] }))
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(registeredTools.size, 6)
+  assert.equal(providers.size, 1)
+
+  // Disposing skills service tears down skill provider while keeping all 6 tools mounted.
+  await skillsFork.dispose()
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(registeredTools.size, 6)
+  assert.equal(providers.size, 0)
+
+  await fork2.dispose()
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(registeredTools.size, 0)
+  assert.equal(providers.size, 0)
+})
+
+test('SKREG-08 parseSkillMarkdown and loadBundledSkills reject malformed metadata and mismatched names', async () => {
+  const { parseSkillMarkdown, loadBundledSkills } = await import('../lib/skills.js')
+
+  assert.throws(() => parseSkillMarkdown('# no frontmatter\n'), /frontmatter/i)
+  assert.throws(() => parseSkillMarkdown('---\nname: Bad_Name\ndescription: valid desc\n---\n# body\n'), /name/i)
+  assert.throws(() => parseSkillMarkdown('---\nname: fast-https-overview\ndescription:\n---\n# body\n'), /description/i)
+  assert.throws(
+    () => parseSkillMarkdown('---\nname: fast-https-other\ndescription: valid desc\n---\n# body\n', { expectedName: 'fast-https-overview' }),
+    /match/i,
+  )
+  assert.throws(() => parseSkillMarkdown('---\nname: fast-https-overview\ndescription: valid desc\n---\n   \n'), /empty/i)
+
+  const dir = mkdtempSync(join(tmpdir(), 'fh-skills-bad-'))
+  try {
+    mkdirSync(join(dir, 'fast-https-overview'), { recursive: true })
+    writeFileSync(join(dir, 'fast-https-overview', 'SKILL.md'), '# missing frontmatter\n')
+    assert.throws(() => loadBundledSkills(dir), /frontmatter/i)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('SKREG-09 host-layer duplicate provider error and pre-aborted signals are handled safely', async () => {
+  const { registerSkills } = await import('../lib/skills.js')
+  const providers = new Map()
+  const warnings = []
+  const logger = { info() {}, warn(msg) { warnings.push(String(msg)) }, error() {} }
+
+  function createProxyRegistry() {
+    return {
+      registerProvider(factory) {
+        const controller = new AbortController()
+        const provider = factory({ signal: controller.signal, invalidate() {} })
+        if (providers.has(provider.name)) {
+          throw new Error(`a skill provider named "${provider.name}" is already registered`)
+        }
+        providers.set(provider.name, { provider, controller })
+        return () => {
+          controller.abort()
+          if (providers.get(provider.name)?.provider === provider) providers.delete(provider.name)
+        }
+      },
+    }
+  }
+
+  // Simulate two distinct Cordis child proxies pointing to the same host SkillRegistry layer.
+  const dispose1 = registerSkills(createProxyRegistry(), { logger })
+  const dispose2 = registerSkills(createProxyRegistry(), { logger })
+  assert.equal(providers.size, 1)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /already registered/i)
+
+  const provider = providers.get('dsh-connect-fast-https').provider
+  const ac = new AbortController()
+  ac.abort(new Error('cancelled by test'))
+  assert.throws(() => provider.list({ signal: ac.signal }), /cancelled by test/)
+  assert.throws(() => provider.get({ name: 'fast-https-overview' }, { signal: ac.signal }), /cancelled by test/)
+  assert.equal(provider.get({ name: 'non-existent-skill' }), null)
+
+  dispose2()
+  assert.equal(providers.size, 1)
+  dispose1()
+  assert.equal(providers.size, 0)
+})
+
+test('SKREG-10 package manifest declares lib and skills payload for distribution', () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.ok(Array.isArray(pkg.files))
+  assert.ok(pkg.files.includes('index.js'))
+  assert.ok(pkg.files.includes('lib'))
+  assert.ok(pkg.files.includes('skills'))
+  assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
+})
