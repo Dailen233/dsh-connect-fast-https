@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Config } from '../lib/config.js'
 import { ServerRegistry } from '../lib/service.js'
+import { registerTools } from '../lib/tools.js'
 import { fakeSubprocess, memoryFs } from './subprocess-stub.js'
 
 const accessLog = [
@@ -142,3 +143,28 @@ test('CT-06 a host key failure stays CONNECTION_FAILED and strict checking stays
   assert.equal(subprocess.calls.length, 1)
   assert.ok(subprocess.calls[0].includes('StrictHostKeyChecking=yes'))
 })
+
+for (const [id, kind, args, argv, expected] of [
+  ['CT-07', 'site', { action: 'show', name: 'www' }, ['site', 'show', 'www'],
+    { name: 'www', host: 'example.com', enabled: true }],
+  ['CT-08', 'cert', { action: 'list' }, ['cert', 'list'],
+    { certificates: [{ name: 'example.com', expires: '2027-01-01' }] }],
+  ['CT-09', 'runtime', { action: 'status' }, ['runtime', 'status'],
+    { active_connections: 2, requests: 10, upstream: 'ok' }],
+]) {
+  test(`${id} ${kind} ${args.action} returns the fake CLI data for the requested server`, async () => {
+    const subprocess = fakeSubprocess()
+    const tools = new Map()
+    registerTools({ register(tool) {
+      tools.set(tool.name, tool)
+      return () => tools.delete(tool.name)
+    } }, registry(subprocess))
+    const tool = tools.get(`fast_https_${kind}`)
+    const result = await tool.execute({ server: 'prod', ...args }, { signal: new AbortController().signal })
+    assert.deepEqual(subprocess.calls, [['fast-https', ...argv, '--json']])
+    assert.equal(result.success, true)
+    assert.equal(result.server_id, 'prod')
+    assert.equal(result.untrusted, true)
+    assert.deepEqual(result.data, expected)
+  })
+}
