@@ -261,7 +261,16 @@ export async function loadRealSshFailureConfig(env = process.env, options = {}) 
 
   assertNoForbiddenSshEnvOverrides(env)
   const selectedScenarios = parseSelectedFailureScenarios(env)
-  const activeScenarios = options.scenarioId ? new Set([options.scenarioId]) : selectedScenarios
+  if (options.scenarioId && !selectedScenarios.has(options.scenarioId)) {
+    throw new RealSshConfigError(
+      'SCENARIO_NOT_SELECTED',
+      `${options.scenarioId} is not included in FAST_HTTPS_SSH_FAILURE_SCENARIOS`,
+    )
+  }
+  // Always validate the full selected scenario set jointly before any SSH
+  // subprocess may start so cross-scenario invariants (such as distinct
+  // known_hosts fixtures and ports) can never be bypassed per scenarioId.
+  const activeScenarios = selectedScenarios
 
   const restrictedDirs = await resolvePersonalSshDirs(options.homeDir)
 
@@ -456,6 +465,12 @@ export async function loadRealSshFailureConfig(env = process.env, options = {}) 
       throw new RealSshConfigError(
         'INVALID_FAILURE_PORT',
         'FAST_HTTPS_SSH_FAILURE_CONNECT_TIMEOUT_PORT must be distinct from FAST_HTTPS_SSH_PORT',
+      )
+    }
+    if (scenarios.connectionRefused && timeoutPort === scenarios.connectionRefused.port) {
+      throw new RealSshConfigError(
+        'INVALID_FAILURE_PORT',
+        'FAST_HTTPS_SSH_FAILURE_CONNECT_TIMEOUT_PORT must be distinct from FAST_HTTPS_SSH_FAILURE_REFUSED_PORT',
       )
     }
     const sshConnectTimeoutSecs = env.FAST_HTTPS_SSH_FAILURE_CONNECT_TIMEOUT_SECS
@@ -713,17 +728,223 @@ function stringListEquals(actual, expected) {
     && actual.every((item, index) => item === expected[index])
 }
 
+const REQUIRED_HARDENED_SSH_OPTIONS = Object.freeze({
+  stricthostkeychecking: 'yes',
+  updatehostkeys: 'no',
+  batchmode: 'yes',
+  connectionattempts: '1',
+  passwordauthentication: 'no',
+  kbdinteractiveauthentication: 'no',
+  hostbasedauthentication: 'no',
+  gssapiauthentication: 'no',
+  preferredauthentications: 'publickey',
+  pubkeyauthentication: 'yes',
+  identitiesonly: 'yes',
+  identityagent: 'none',
+  certificatefile: 'none',
+  forwardagent: 'no',
+  forwardx11: 'no',
+  forwardx11trusted: 'no',
+  clearallforwardings: 'yes',
+  requesttty: 'no',
+  tunnel: 'no',
+  controlmaster: 'no',
+  controlpath: 'none',
+  permitlocalcommand: 'no',
+})
+
+const FORBIDDEN_SSH_FLAGS = new Set(['-i', '-N', '-L', '-R', '-D', '-W', '-t', '-tt', '-A', '-X', '-Y', '-J', '-f', '-M', '-S'])
+
 /**
- * Check that model-visible failure outputs, rendered text, AbortError messages,
- * and execution records do not leak SSH identity files, known_hosts paths,
- * connection strings, OpenSSH flags, PEM headers, raw OpenSSH diagnostics,
- * unauthorized server IDs, or raw policy markers.
+ * Strip optional surrounding double quotes used by OpenSSH `-o Keyword="path with space"`.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function unquoteSshOptionValue(value) {
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    return value.slice(1, -1)
+  }
+  return value
+}
+
+/**
+ * Independent parser and verifier for a captured local `ssh` invocation argv.
+ * Does NOT call production `sshArgv()` to build expectations; directly inspects
+ * the captured executable, destination (`user@host`), `-p <port>`, `-F none`,
+ * `-o IdentityFile`, `-o UserKnownHostsFile`, `-o ConnectTimeout`, mandatory
+ * hardened security options, and single-quoted remote CLI arguments.
+ *
+ * Uses `safeAssert` exclusively so failure reports never echo raw argv, paths,
+ * ports, hosts, or usernames.
+ *
+ * @param {readonly string[] | undefined} argv
+ * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} cfg
+ * @param {readonly string[]} expectedRemoteArgv
+ * @param {string} label
+ */
+export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, label) {
+  safeAssert(Array.isArray(argv) && argv.length >= 5, `${label} captured subprocess argv is missing or malformed`)
+  const executable = argv[0]
+  safeAssert(
+    typeof executable === 'string' && isAbsolute(executable) && basename(executable) === 'ssh',
+    `${label} subprocess executable must be an absolute path to ssh`,
+  )
+
+  const sepIndex = argv.indexOf('--')
+  safeAssert(sepIndex > 1 && sepIndex + 2 <= argv.length, `${label} captured ssh argv must include "-- <destination> <remote-argv>"`)
+
+  const flagTokens = argv.slice(1, sepIndex)
+  const destination = argv[sepIndex + 1]
+  const remoteTokens = argv.slice(sepIndex + 2)
+
+  /** @type {string[]} */
+  const configFileFlags = []
+  /** @type {string[]} */
+  const portFlags = []
+  /** @type {Map<string, string[]>} */
+  const optionsMap = new Map()
+
+  for (let i = 0; i < flagTokens.length; i += 1) {
+    const token = flagTokens[i]
+    safeAssert(typeof token === 'string' && token.length > 0, `${label} ssh argv contains invalid flag token`)
+    safeAssert(!FORBIDDEN_SSH_FLAGS.has(token), `${label} ssh argv contains forbidden SSH flag`)
+
+    if (token === '-F') {
+      safeAssert(i + 1 < flagTokens.length, `${label} ssh argv -F flag is missing its value`)
+      configFileFlags.push(flagTokens[++i])
+    } else if (token === '-p') {
+      safeAssert(i + 1 < flagTokens.length, `${label} ssh argv -p flag is missing its port value`)
+      portFlags.push(flagTokens[++i])
+    } else if (token === '-o') {
+      safeAssert(i + 1 < flagTokens.length, `${label} ssh argv -o flag is missing its option value`)
+      const kv = flagTokens[++i]
+      const eq = kv.indexOf('=')
+      safeAssert(eq > 0 && eq < kv.length - 1, `${label} ssh argv -o option is malformed`)
+      const key = kv.slice(0, eq).toLowerCase()
+      const val = unquoteSshOptionValue(kv.slice(eq + 1))
+      const list = optionsMap.get(key) ?? []
+      list.push(val)
+      optionsMap.set(key, list)
+    } else {
+      safeAssert(false, `${label} ssh argv contains unexpected SSH option`)
+    }
+  }
+
+  safeAssert(configFileFlags.length === 1 && configFileFlags[0] === 'none', `${label} ssh argv must enforce isolated "-F none"`)
+  safeAssert(portFlags.length === 1 && portFlags[0] === String(cfg.ssh.port), `${label} ssh argv port did not match target failure port`)
+
+  for (const [key, expectedVal] of Object.entries(REQUIRED_HARDENED_SSH_OPTIONS)) {
+    const vals = optionsMap.get(key)
+    safeAssert(
+      Array.isArray(vals) && vals.length === 1 && vals[0].toLowerCase() === expectedVal,
+      `${label} ssh argv did not enforce required security option (${key})`,
+    )
+  }
+
+  const connectTimeoutVals = optionsMap.get('connecttimeout')
+  safeAssert(
+    Array.isArray(connectTimeoutVals) && connectTimeoutVals.length === 1 && connectTimeoutVals[0] === String(cfg.ssh.connectTimeoutSecs),
+    `${label} ssh argv ConnectTimeout did not match target configuration`,
+  )
+
+  const identityVals = optionsMap.get('identityfile')
+  safeAssert(
+    Array.isArray(identityVals) && identityVals.length === 1 && identityVals[0] === cfg.ssh.privateKeyPath,
+    `${label} ssh argv IdentityFile did not match configured isolated identity file`,
+  )
+
+  const knownHostsVals = optionsMap.get('userknownhostsfile')
+  safeAssert(
+    Array.isArray(knownHostsVals) && knownHostsVals.length === 1 && knownHostsVals[0] === cfg.ssh.knownHostsFile,
+    `${label} ssh argv UserKnownHostsFile did not match configured isolated known_hosts fixture`,
+  )
+
+  safeAssert(
+    destination === `${cfg.ssh.user}@${cfg.ssh.host}`,
+    `${label} ssh argv destination user@host did not match configured target`,
+  )
+
+  safeAssert(remoteTokens.length === expectedRemoteArgv.length, `${label} ssh argv remote command token count mismatch`)
+  const decodedRemote = remoteTokens.map((tok) => {
+    safeAssert(
+      typeof tok === 'string' && tok.length >= 2 && tok.startsWith("'") && tok.endsWith("'"),
+      `${label} remote CLI argv elements must be individually single-quoted`,
+    )
+    return tok.slice(1, -1).replaceAll("'\\''", "'")
+  })
+  safeAssert(
+    stringListEquals(decodedRemote, expectedRemoteArgv),
+    `${label} ssh argv remote CLI path or command arguments did not match expected operation`,
+  )
+}
+
+/**
+ * Recursively collect every auditable string across an arbitrary model-visible
+ * value (plain objects, arrays, nested metadata, Errors, Maps, Sets) while
+ * rejecting opaque types that could silently bypass redaction checks.
+ *
+ * @param {unknown} value
+ * @param {string} label
+ * @param {string[]} out
+ * @param {Set<object>} seen
+ */
+function collectAuditableStrings(value, label, out, seen) {
+  if (value === null || value === undefined || typeof value === 'boolean' || typeof value === 'number') {
+    return
+  }
+  if (typeof value === 'string') {
+    out.push(value)
+    return
+  }
+  if (typeof value !== 'object') {
+    safeAssert(false, `${label} contains non-auditable value type (${typeof value})`)
+  }
+  const obj = /** @type {object} */ (value)
+  if (seen.has(obj)) return
+  seen.add(obj)
+
+  if (obj instanceof Error) {
+    if (typeof obj.name === 'string') out.push(obj.name)
+    if (typeof obj.message === 'string') out.push(obj.message)
+    if (typeof obj.stack === 'string') out.push(obj.stack)
+    if ('cause' in obj && obj.cause !== undefined) {
+      collectAuditableStrings(obj.cause, label, out, seen)
+    }
+  }
+  if (Array.isArray(obj)) {
+    for (const item of obj) {
+      collectAuditableStrings(item, label, out, seen)
+    }
+    return
+  }
+  if (obj instanceof Map) {
+    for (const [k, v] of obj.entries()) {
+      collectAuditableStrings(k, label, out, seen)
+      collectAuditableStrings(v, label, out, seen)
+    }
+    return
+  }
+  if (obj instanceof Set) {
+    for (const item of obj.values()) {
+      collectAuditableStrings(item, label, out, seen)
+    }
+    return
+  }
+  for (const [key, val] of Object.entries(obj)) {
+    out.push(key)
+    collectAuditableStrings(val, label, out, seen)
+  }
+}
+
+/**
+ * Check that model-visible failure outputs, all rendered blocks, nested fields,
+ * AbortError messages, and execution records do not leak SSH identity files,
+ * known_hosts paths, connection strings, OpenSSH flags, PEM headers, raw
+ * OpenSSH diagnostics, unauthorized server IDs, or raw policy markers.
  *
  * Allows the plugin's own fixed sanitized host-key error summaries while
- * strictly forbidding raw OpenSSH stderr banners/lines (such as
- * `WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED`, `Offending ... key in`,
- * `No ... host key is known for`, `The authenticity of host`, or
- * `ssh: connect to host`).
+ * strictly forbidding raw OpenSSH stderr banners/lines.
  *
  * @param {unknown} payload
  * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} cfg
@@ -731,7 +952,21 @@ function stringListEquals(actual, expected) {
  * @param {readonly [string, string][]} [extraForbidden=[]]
  */
 export function assertNoFailureSensitiveLeak(payload, cfg, label, extraForbidden = []) {
-  const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload)
+  /** @type {string[]} */
+  const fragments = []
+  collectAuditableStrings(payload, label, fragments, new Set())
+  let serialized = fragments.join('\n')
+  if (typeof payload !== 'string') {
+    try {
+      const jsonForm = JSON.stringify(payload)
+      if (typeof jsonForm === 'string') {
+        serialized = `${serialized}\n${jsonForm}`
+      }
+    } catch {
+      // Non-JSON-serializable Error/cyclic structures already collected above.
+    }
+  }
+
   const forbiddenExact = [
     ['privateKeyPath', cfg.ssh.privateKeyPath],
     ['knownHostsFile', cfg.ssh.knownHostsFile],
@@ -784,8 +1019,10 @@ export function assertNoFailureSensitiveLeak(payload, cfg, label, extraForbidden
 }
 
 /**
- * Render tool output and check both structured result and rendered text for
- * sensitive leaks BEFORE any business assertions run.
+ * Render tool output and audit the entire structured result and ALL rendered
+ * output blocks (including nested properties) for sensitive leaks BEFORE any
+ * business assertions run. Rejects malformed/unexpected render block shapes
+ * so nothing can silently bypass auditing.
  *
  * @param {object} tool
  * @param {Record<string, unknown>} args
@@ -799,16 +1036,28 @@ function renderAndAuditFailureOutput(tool, args, result, cfg, label, extraForbid
   assertNoFailureSensitiveLeak(result, cfg, `${label} result`, extraForbidden)
   const rendered = tool.output.render(args, result)
   safeAssert(
-    Array.isArray(rendered) && rendered.length > 0 && typeof rendered[0]?.text === 'string',
-    `${label} output.render must return a non-empty text block`,
+    Array.isArray(rendered) && rendered.length > 0,
+    `${label} output.render must return a non-empty array of output blocks`,
   )
-  const renderedText = rendered[0].text
-  assertNoFailureSensitiveLeak(renderedText, cfg, `${label} render`, extraForbidden)
-  return renderedText
+  for (let i = 0; i < rendered.length; i += 1) {
+    const block = rendered[i]
+    safeAssert(
+      block !== null && typeof block === 'object' && !Array.isArray(block),
+      `${label} output.render block #${i} must be a structured object`,
+    )
+    assertNoFailureSensitiveLeak(block, cfg, `${label} render block #${i}`, extraForbidden)
+  }
+  assertNoFailureSensitiveLeak(rendered, cfg, `${label} full render output`, extraForbidden)
+  safeAssert(
+    typeof rendered[0]?.text === 'string' && rendered[0].text.length > 0,
+    `${label} output.render primary block must contain a non-empty text string`,
+  )
+  return rendered[0].text
 }
 
 /**
- * Verify common single-call, zero-retry, zero-fallback SSH failure invariants.
+ * Verify common single-call, exact-SSH-argv, zero-retry, zero-fallback SSH
+ * failure invariants.
  *
  * @param {object} env
  * @param {number} startSpawn
@@ -821,15 +1070,47 @@ function assertSingleSshFailureExecution(env, startSpawn, startRecord, expectedR
   const spawns = env.subprocess.spawnCalls.slice(startSpawn)
   const records = env.subprocess.executionRecords.slice(startRecord)
   safeAssert(spawns.length === 1, `${label} must spawn exactly one SSH subprocess with zero internal retries or target fallbacks`)
+  assertCapturedSshInvocationArgv(spawns[0], env.cfg, expectedRemoteArgv, label)
   safeAssert(records.length === 1, `${label} must produce exactly one sanitized execution record`)
   const record = records[0]
   assertNoFailureSensitiveLeak(record, env.cfg, `${label} execution record`)
+  safeAssert(record.index === startSpawn, `${label} execution record index must match captured spawn call`)
   safeAssert(record.transport === 'ssh', `${label} execution record must use ssh transport (no local fallback)`)
   safeAssert(
     stringListEquals(record.remoteArgv, expectedRemoteArgv),
     `${label} executed an unexpected remote CLI argv`,
   )
   return record
+}
+
+/**
+ * Race an async operation against an active monotonic watchdog timer so an
+ * unbounded wait fails deterministically instead of hanging.
+ *
+ * @template T
+ * @param {() => Promise<T>} fn
+ * @param {number} watchdogMs
+ * @param {string} label
+ * @returns {Promise<{ value: T, elapsedMs: number }>}
+ */
+async function runWithBoundedWatchdog(fn, watchdogMs, label) {
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let timer
+  const startedAt = performance.now()
+  try {
+    const value = await Promise.race([
+      fn(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label} exceeded active bounded watchdog ceiling`))
+        }, Math.max(1, watchdogMs))
+        timer.unref?.()
+      }),
+    ])
+    return { value, elapsedMs: performance.now() - startedAt }
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 /**
@@ -890,6 +1171,10 @@ export async function runRsshErr01UnknownHostKey(env, label = 'RSSH-ERR-01 unkno
     record.sshFailureCategory === 'host_key_verification_failed',
     `${label} insufficient or mismatched evidence: expected host_key_verification_failed`,
   )
+  safeAssert(
+    record.hostKeyDiagnostic === 'unknown_host_key',
+    `${label} insufficient evidence: bare generic host key failure cannot independently prove unknown_host_key`,
+  )
   assertFailureToolContract(result, renderedText, env.cfg, ErrorCodes.CONNECTION_FAILED, label)
   safeAssert(/host key verification failed|unknown or not trusted/i.test(result.error.message), `${label} message must describe host key verification failure`)
 
@@ -929,6 +1214,10 @@ export async function runRsshErr02ChangedHostKey(env, label = 'RSSH-ERR-02 chang
   safeAssert(
     record.sshFailureCategory === 'host_key_changed',
     `${label} insufficient or mismatched evidence: expected host_key_changed`,
+  )
+  safeAssert(
+    record.hostKeyDiagnostic === 'host_key_changed',
+    `${label} insufficient evidence: expected independent hostKeyDiagnostic=host_key_changed`,
   )
   assertFailureToolContract(result, renderedText, env.cfg, ErrorCodes.CONNECTION_FAILED, label)
   safeAssert(/host key mismatch|identification has changed/i.test(result.error.message), `${label} message must describe host key change`)
@@ -987,9 +1276,9 @@ export async function runRsshErr04ConnectTimeout(env, label = 'RSSH-ERR-04 SSH c
   const startRecord = env.subprocess.executionRecords.length
   const expectedCode = env.cfg.scenarios?.connectTimeout?.expectedCode ?? ErrorCodes.CONNECTION_FAILED
 
-  const startedAt = Date.now()
+  const startedAt = performance.now()
   const result = await serviceTool.execute(args, { signal: env.signal })
-  const elapsedMs = Date.now() - startedAt
+  const elapsedMs = performance.now() - startedAt
   const renderedText = renderAndAuditFailureOutput(serviceTool, args, result, env.cfg, label)
 
   const record = assertSingleSshFailureExecution(
@@ -1028,11 +1317,29 @@ export async function runRsshErr05OverallTimeout(env, label = 'RSSH-ERR-05 overa
   const args = { ...actionSpec.input, server: env.cfg.serverId }
   const startSpawn = env.subprocess.spawnCalls.length
   const startRecord = env.subprocess.executionRecords.length
-  const maxBoundedMs = env.maxBoundedWaitMs ?? ((env.cfg.commandTimeoutSecs * 1000) + DEFAULT_BOUNDED_GRACE_BUFFER_MS)
 
-  const startedAt = Date.now()
-  const result = await tool.execute(args, { signal: env.signal })
-  const elapsedMs = Date.now() - startedAt
+  safeAssert(
+    typeof env.cfg.commandTimeoutSecs === 'number' && Number.isFinite(env.cfg.commandTimeoutSecs) && env.cfg.commandTimeoutSecs > 0,
+    `${label} requires a valid positive commandTimeoutSecs`,
+  )
+  if (env.mountedCommandTimeoutSecs !== undefined) {
+    safeAssert(
+      env.mountedCommandTimeoutSecs === env.cfg.commandTimeoutSecs,
+      `${label} mounted commandTimeoutSecs mismatch: effective timeout must match configured commandTimeoutSecs`,
+    )
+  }
+
+  const expectedTimeoutMs = env.cfg.commandTimeoutSecs * 1000
+  const lowerToleranceMs = Math.min(100, Math.max(15, Math.round(expectedTimeoutMs * 0.15)))
+  const minExpectedMs = Math.max(1, expectedTimeoutMs - lowerToleranceMs)
+  const maxBoundedMs = env.maxBoundedWaitMs ?? (expectedTimeoutMs + DEFAULT_BOUNDED_GRACE_BUFFER_MS)
+  safeAssert(maxBoundedMs > minExpectedMs, `${label} maxBoundedWaitMs must exceed expected timeout lower bound`)
+
+  const { value: result, elapsedMs } = await runWithBoundedWatchdog(
+    () => tool.execute(args, { signal: env.signal }),
+    maxBoundedMs + 50,
+    label,
+  )
   const renderedText = renderAndAuditFailureOutput(tool, args, result, env.cfg, label)
 
   const record = assertSingleSshFailureExecution(
@@ -1042,10 +1349,12 @@ export async function runRsshErr05OverallTimeout(env, label = 'RSSH-ERR-05 overa
     [env.cfg.cliPath, ...actionSpec.cliArgs],
     label,
   )
-  safeAssert(elapsedMs <= maxBoundedMs, `${label} wait exceeded bounded timeout + grace ceiling`)
   safeAssert(record.spawnError === false, `${label} must not fail with local spawn error`)
   safeAssert(record.terminated === true, `${label} must request local subprocess termination on timeout`)
+  safeAssert(record.sshFailureCategory !== 'connect_timeout', `${label} SSH connect timeout cannot masquerade as overall command timeout`)
   assertFailureToolContract(result, renderedText, env.cfg, ErrorCodes.OPERATION_TIMEOUT, label)
+  safeAssert(elapsedMs >= minExpectedMs, `${label} premature timeout returned before configured commandTimeoutSecs lower bound`)
+  safeAssert(elapsedMs <= maxBoundedMs, `${label} wait exceeded bounded timeout + grace ceiling`)
   safeAssert(/timed out and was not retried/i.test(result.error.message), `${label} message must report non-retried timeout`)
   safeAssert(/remote command exit is unknown|remote command exit states are unknown/i.test(result.error.message), `${label} must not assert that remote process exited`)
   safeAssert(!/remote command exited\b/i.test(result.error.message), `${label} must never claim remote process exited`)
@@ -1246,6 +1555,7 @@ export async function runRsshErr11UserAbort(env, label = 'RSSH-ERR-11 user abort
   const controller = new AbortController()
   const serviceTool = env.ctx.registered.get('fast_https_service')
   const args = { action: 'status', server: env.cfg.serverId }
+  const expectedRemoteArgv = [env.cfg.cliPath, 'service', 'status', '--json']
   const startSpawn = env.subprocess.spawnCalls.length
   const startRecord = env.subprocess.executionRecords.length
   const maxBoundedMs = env.maxBoundedWaitMs ?? (abortAfterMs + DEFAULT_BOUNDED_GRACE_BUFFER_MS)
@@ -1255,17 +1565,27 @@ export async function runRsshErr11UserAbort(env, label = 'RSSH-ERR-11 user abort
   }, abortAfterMs)
   abortTimer.unref?.()
 
-  const startedAt = Date.now()
   let caught = null
   let unexpectedResult = null
+  let elapsedMs = 0
   try {
-    unexpectedResult = await serviceTool.execute(args, { signal: controller.signal })
-  } catch (error) {
-    caught = error
+    const outcome = await runWithBoundedWatchdog(
+      async () => {
+        try {
+          return { completed: true, result: await serviceTool.execute(args, { signal: controller.signal }), error: null }
+        } catch (error) {
+          return { completed: false, result: null, error }
+        }
+      },
+      maxBoundedMs + 50,
+      label,
+    )
+    elapsedMs = outcome.elapsedMs
+    unexpectedResult = outcome.value.result
+    caught = outcome.value.error
   } finally {
     clearTimeout(abortTimer)
   }
-  const elapsedMs = Date.now() - startedAt
 
   if (unexpectedResult !== null) {
     assertNoFailureSensitiveLeak(unexpectedResult, env.cfg, `${label} unexpected result`, [['abort reason', secretReasonMarker]])
@@ -1285,14 +1605,54 @@ export async function runRsshErr11UserAbort(env, label = 'RSSH-ERR-11 user abort
   safeAssert(elapsedMs <= maxBoundedMs, `${label} abort cleanup exceeded bounded grace ceiling`)
   safeAssert(/remote command exit is unknown|remote command exit states are unknown/i.test(dshMsg), `${label} must not claim remote command exited`)
 
+  safeAssert(env.ctx.fsRequests === 0 && env.ctx.credentialRequests === 0, `${label} must not access fs or credentials`)
   const spawns = env.subprocess.spawnCalls.slice(startSpawn)
-  safeAssert(spawns.length === 1, `${label} must spawn exactly one SSH subprocess without retries`)
+  safeAssert(spawns.length === 1, `${label} must spawn exactly one SSH subprocess without retries or target fallbacks`)
+  assertCapturedSshInvocationArgv(spawns[0], env.cfg, expectedRemoteArgv, label)
+
   const records = env.subprocess.executionRecords.slice(startRecord)
-  safeAssert(records.length <= 1, `${label} must record at most one execution record (no duplicate records)`)
-  if (records.length === 1) {
-    assertNoFailureSensitiveLeak(records[0], env.cfg, `${label} execution record`, [['abort reason', secretReasonMarker]])
-    safeAssert(records[0].transport === 'ssh', `${label} execution record must use ssh transport`)
+  const terminateRequested = Boolean(env.subprocess.terminateRequests?.has(startSpawn))
+
+  if (caught.terminationState === 'local-exited') {
+    safeAssert(caught.hostResponded === true, `${label} local-exited must report hostResponded=true`)
+    safeAssert(records.length === 1, `${label} local-exited must produce exactly one final execution record`)
+    const record = records[0]
+    assertNoFailureSensitiveLeak(record, env.cfg, `${label} execution record`, [['abort reason', secretReasonMarker]])
+    safeAssert(record.index === startSpawn, `${label} execution record index must match captured spawn call`)
+    safeAssert(record.transport === 'ssh', `${label} execution record must use ssh transport`)
+    safeAssert(
+      stringListEquals(record.remoteArgv, expectedRemoteArgv),
+      `${label} execution record remote CLI argv did not match expected operation`,
+    )
+    safeAssert(record.terminated === true, `${label} local-exited execution record must confirm termination was requested`)
+    safeAssert(
+      record.spawnError === false && (record.signal !== null || typeof record.exitCode === 'number'),
+      `${label} local-exited execution record must contain local process exit evidence`,
+    )
+  } else if (caught.terminationState === 'host-error') {
+    safeAssert(caught.hostResponded === true, `${label} host-error must report hostResponded=true`)
+    safeAssert(records.length <= 1, `${label} host-error must not produce duplicate execution records`)
+    safeAssert(
+      terminateRequested || records[0]?.terminated === true,
+      `${label} host-error requires evidence that subprocess termination was requested`,
+    )
+    safeAssert(/host reported an error/i.test(dshMsg), `${label} host-error message must report host error`)
+    safeAssert(/local SSH and remote command exit states are unknown/i.test(dshMsg), `${label} host-error message must state local and remote exit states are unknown`)
+    if (records.length === 1) {
+      assertNoFailureSensitiveLeak(records[0], env.cfg, `${label} execution record`, [['abort reason', secretReasonMarker]])
+      safeAssert(records[0].index === startSpawn, `${label} execution record index must match captured spawn call`)
+      safeAssert(records[0].transport === 'ssh', `${label} execution record must use ssh transport`)
+      safeAssert(stringListEquals(records[0].remoteArgv, expectedRemoteArgv), `${label} execution record remote CLI argv mismatch`)
+    }
+  } else {
+    // grace-timeout: host did not settle within grace window; never fabricate an exit record.
+    safeAssert(caught.hostResponded === false, `${label} grace-timeout must report hostResponded=false`)
+    safeAssert(records.length === 0, `${label} grace-timeout must not fabricate a final exit execution record`)
+    safeAssert(terminateRequested, `${label} grace-timeout requires evidence that subprocess termination was requested`)
+    safeAssert(/grace period/i.test(dshMsg), `${label} grace-timeout message must report grace period expiration`)
+    safeAssert(/local SSH and remote command exit states are unknown/i.test(dshMsg), `${label} grace-timeout message must state local and remote exit states are unknown`)
   }
+
   return { caught, dshMsg, elapsedMs }
 }
 

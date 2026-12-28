@@ -60,6 +60,7 @@ function createFailureEnv(targetCfg) {
     cfg: targetCfg,
     ctx,
     subprocess,
+    mountedCommandTimeoutSecs: targetCfg.commandTimeoutSecs,
     signal: AbortSignal.timeout(Math.max(15000, targetCfg.commandTimeoutSecs * 1000 + 8000)),
     async close() {
       ctx.teardown()
@@ -70,7 +71,22 @@ function createFailureEnv(targetCfg) {
 }
 
 /**
- * Run one scenario cleanly with isolated setup and guaranteed cleanup.
+ * Run one scenario using an already jointly-validated target configuration.
+ *
+ * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} targetCfg
+ * @param {(env: ReturnType<typeof createFailureEnv>) => Promise<unknown>} runner
+ */
+async function runWithDerivedFailureEnv(targetCfg, runner) {
+  const env = createFailureEnv(targetCfg)
+  try {
+    await runner(env)
+  } finally {
+    await env.close()
+  }
+}
+
+/**
+ * Run one scenario cleanly with joint selected-scenario validation and cleanup.
  *
  * @param {string} scenarioId
  * @param {(baseCfg: Awaited<ReturnType<typeof loadRealSshFailureConfig>>) => Awaited<ReturnType<typeof loadRealSshFailureConfig>>} deriveCfg
@@ -79,12 +95,7 @@ function createFailureEnv(targetCfg) {
 async function executeFailureScenario(scenarioId, deriveCfg, runner) {
   const baseCfg = await loadRealSshFailureConfig(process.env, { scenarioId })
   const targetCfg = deriveCfg(baseCfg)
-  const env = createFailureEnv(targetCfg)
-  try {
-    await runner(env)
-  } finally {
-    await env.close()
-  }
+  await runWithDerivedFailureEnv(targetCfg, runner)
 }
 
 test('RSSH-ERR-01 unknown SSH host key is rejected strictly without modifying known_hosts', {
@@ -240,11 +251,10 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.unknownHostKey) {
     checks.push({
       name: 'RSSH-ERR-01',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-01',
-        (c) => deriveFailureTargetConfig(c, {
-          port: c.scenarios.unknownHostKey.port,
-          knownHostsFile: c.scenarios.unknownHostKey.knownHostsFile,
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, {
+          port: baseCfg.scenarios.unknownHostKey.port,
+          knownHostsFile: baseCfg.scenarios.unknownHostKey.knownHostsFile,
         }),
         (env) => runRsshErr01UnknownHostKey(env, 'RSSH-ERR-12/01 unknown host key'),
       ),
@@ -253,11 +263,10 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.changedHostKey) {
     checks.push({
       name: 'RSSH-ERR-02',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-02',
-        (c) => deriveFailureTargetConfig(c, {
-          port: c.scenarios.changedHostKey.port,
-          knownHostsFile: c.scenarios.changedHostKey.knownHostsFile,
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, {
+          port: baseCfg.scenarios.changedHostKey.port,
+          knownHostsFile: baseCfg.scenarios.changedHostKey.knownHostsFile,
         }),
         (env) => runRsshErr02ChangedHostKey(env, 'RSSH-ERR-12/02 changed host key'),
       ),
@@ -266,9 +275,8 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.connectionRefused) {
     checks.push({
       name: 'RSSH-ERR-03',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-03',
-        (c) => deriveFailureTargetConfig(c, { port: c.scenarios.connectionRefused.port }),
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.connectionRefused.port }),
         (env) => runRsshErr03ConnectionRefused(env, 'RSSH-ERR-12/03 connection refused'),
       ),
     })
@@ -276,12 +284,11 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.connectTimeout) {
     checks.push({
       name: 'RSSH-ERR-04',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-04',
-        (c) => deriveFailureTargetConfig(c, {
-          port: c.scenarios.connectTimeout.port,
-          connectTimeoutSecs: c.scenarios.connectTimeout.connectTimeoutSecs,
-          commandTimeoutSecs: c.scenarios.connectTimeout.commandTimeoutSecs,
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, {
+          port: baseCfg.scenarios.connectTimeout.port,
+          connectTimeoutSecs: baseCfg.scenarios.connectTimeout.connectTimeoutSecs,
+          commandTimeoutSecs: baseCfg.scenarios.connectTimeout.commandTimeoutSecs,
         }),
         (env) => runRsshErr04ConnectTimeout(env, 'RSSH-ERR-12/04 connect timeout'),
       ),
@@ -290,13 +297,12 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.overallTimeout) {
     checks.push({
       name: 'RSSH-ERR-05',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-05',
-        (c) => deriveFailureTargetConfig(c, {
-          port: c.scenarios.overallTimeout.port,
-          cliPath: c.scenarios.overallTimeout.cliPath,
-          connectTimeoutSecs: c.scenarios.overallTimeout.connectTimeoutSecs,
-          commandTimeoutSecs: c.scenarios.overallTimeout.commandTimeoutSecs,
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, {
+          port: baseCfg.scenarios.overallTimeout.port,
+          cliPath: baseCfg.scenarios.overallTimeout.cliPath,
+          connectTimeoutSecs: baseCfg.scenarios.overallTimeout.connectTimeoutSecs,
+          commandTimeoutSecs: baseCfg.scenarios.overallTimeout.commandTimeoutSecs,
         }),
         (env) => runRsshErr05OverallTimeout(env, 'RSSH-ERR-12/05 overall timeout'),
       ),
@@ -305,11 +311,10 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.remoteCliMissing) {
     checks.push({
       name: 'RSSH-ERR-06',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-06',
-        (c) => deriveFailureTargetConfig(c, {
-          port: c.scenarios.remoteCliMissing.port,
-          cliPath: c.scenarios.remoteCliMissing.cliPath,
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, {
+          port: baseCfg.scenarios.remoteCliMissing.port,
+          cliPath: baseCfg.scenarios.remoteCliMissing.cliPath,
         }),
         (env) => runRsshErr06RemoteCliMissing(env, 'RSSH-ERR-12/06 remote CLI missing'),
       ),
@@ -318,11 +323,10 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.remoteCliNotExecutable) {
     checks.push({
       name: 'RSSH-ERR-07',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-07',
-        (c) => deriveFailureTargetConfig(c, {
-          port: c.scenarios.remoteCliNotExecutable.port,
-          cliPath: c.scenarios.remoteCliNotExecutable.cliPath,
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, {
+          port: baseCfg.scenarios.remoteCliNotExecutable.port,
+          cliPath: baseCfg.scenarios.remoteCliNotExecutable.cliPath,
         }),
         (env) => runRsshErr07RemoteCliNotExecutable(env, 'RSSH-ERR-12/07 remote CLI not executable'),
       ),
@@ -331,9 +335,8 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.remotePolicyDenied) {
     checks.push({
       name: 'RSSH-ERR-08',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-08',
-        (c) => deriveFailureTargetConfig(c, { port: c.scenarios.remotePolicyDenied.port }),
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.remotePolicyDenied.port }),
         (env) => runRsshErr08RemotePolicyDenied(env, 'RSSH-ERR-12/08 remote policy denied'),
       ),
     })
@@ -341,9 +344,8 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.remoteUnknownFailure) {
     checks.push({
       name: 'RSSH-ERR-09',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-09',
-        (c) => deriveFailureTargetConfig(c, { port: c.scenarios.remoteUnknownFailure.port }),
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.remoteUnknownFailure.port }),
         (env) => runRsshErr09RemoteUnknownFailure(env, 'RSSH-ERR-12/09 remote unknown failure'),
       ),
     })
@@ -351,11 +353,10 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.businessError) {
     checks.push({
       name: 'RSSH-ERR-10',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-10',
-        (c) => deriveFailureTargetConfig(c, {
-          port: c.scenarios.businessError.port,
-          cliPath: c.scenarios.businessError.cliPath,
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, {
+          port: baseCfg.scenarios.businessError.port,
+          cliPath: baseCfg.scenarios.businessError.cliPath,
         }),
         (env) => runRsshErr10BusinessError(env, 'RSSH-ERR-12/10 business error'),
       ),
@@ -364,11 +365,10 @@ test('RSSH-ERR-12 all configured failure paths protect sensitive SSH details and
   if (baseCfg.scenarios.userAbort) {
     checks.push({
       name: 'RSSH-ERR-11',
-      run: () => executeFailureScenario(
-        'RSSH-ERR-11',
-        (c) => deriveFailureTargetConfig(c, {
-          port: c.scenarios.userAbort.port,
-          cliPath: c.scenarios.userAbort.cliPath,
+      run: () => runWithDerivedFailureEnv(
+        deriveFailureTargetConfig(baseCfg, {
+          port: baseCfg.scenarios.userAbort.port,
+          cliPath: baseCfg.scenarios.userAbort.cliPath,
         }),
         (env) => runRsshErr11UserAbort(env, 'RSSH-ERR-12/11 user abort'),
       ),

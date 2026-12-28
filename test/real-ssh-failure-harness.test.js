@@ -15,6 +15,7 @@ import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { inspect } from 'node:util'
 import { ErrorCodes } from '../lib/cli/errors.js'
+import { toAbortError } from '../lib/cli/spawn.js'
 import {
   buildFailureLabServers,
   deriveFailureTargetConfig,
@@ -112,11 +113,13 @@ function createSyntheticFailureEnv(targetCfg, responder, options = {}) {
   const resolveCalls = []
   const spawnCalls = []
   const executionRecords = []
+  const terminateRequests = new Set()
 
   const subprocess = {
     resolveCalls,
     spawnCalls,
     executionRecords,
+    terminateRequests,
     activeCount: 0,
     async resolveExecutable(command) {
       resolveCalls.push(command)
@@ -157,6 +160,7 @@ function createSyntheticFailureEnv(targetCfg, responder, options = {}) {
         }
         const terminate = () => {
           terminated = true
+          terminateRequests.add(callIndex)
           if (spec.ignoreTerminate) return
           setTimeout(settleHang, spec.terminateDelayMs ?? 10).unref?.()
         }
@@ -212,11 +216,12 @@ function createSyntheticFailureEnv(targetCfg, responder, options = {}) {
     async cleanup() {},
   }
 
+  const mountedCommandTimeoutSecs = options.commandTimeoutSecs ?? targetCfg.commandTimeoutSecs
   const ctx = mountPluginForTest({
     subprocess,
     config: {
       defaultServer: '',
-      commandTimeoutSecs: options.commandTimeoutSecs ?? targetCfg.commandTimeoutSecs,
+      commandTimeoutSecs: mountedCommandTimeoutSecs,
       servers: buildFailureLabServers(targetCfg),
     },
   })
@@ -225,6 +230,7 @@ function createSyntheticFailureEnv(targetCfg, responder, options = {}) {
     cfg: targetCfg,
     ctx,
     subprocess,
+    mountedCommandTimeoutSecs,
     signal: new AbortController().signal,
     maxBoundedWaitMs: options.maxBoundedWaitMs,
     skipKnownHostsHash: options.skipKnownHostsHash ?? false,
@@ -962,5 +968,557 @@ test('FAIL-HARNESS-13 harness rejects incomplete/duplicate execution evidence an
   for (const entry of pkg.files) {
     assert.equal(String(entry).includes('test/'), false, 'package.json files must not include test/')
     assert.equal(String(entry).includes('real-ssh-failure'), false, 'package.json files must not include failure harness')
+  }
+})
+
+test('FAIL-HARNESS-14 R01 RSSH-ERR-11 requires complete execution evidence for local-exited, checks remote CLI argv, and supports host-error/grace-timeout', { timeout: 5000 }, async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const cfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome, scenarioId: 'RSSH-ERR-11' })
+
+    // Repro 1: local-exited with omitRecordOnTerminate=true (0 execution records) MUST FAIL.
+    const envMissingRec = createSyntheticFailureEnv(cfg, () => ({
+      hang: true,
+      terminateDelayMs: 5,
+      omitRecordOnTerminate: true,
+    }), { maxBoundedWaitMs: 1500 })
+    try {
+      await assert.rejects(
+        () => runRsshErr11UserAbort(envMissingRec),
+        /execution record/i,
+        'local-exited without an execution record must fail',
+      )
+    } finally {
+      await envMissingRec.close()
+    }
+
+    // Repro 2: local-exited where actual remote CLI argv was tampered to wrong command MUST FAIL.
+    const envWrongCmd = createSyntheticFailureEnv(cfg, () => ({
+      hang: true,
+      terminateDelayMs: 5,
+    }), { maxBoundedWaitMs: 1500 })
+    const origSpawnWrongCmd = envWrongCmd.subprocess.spawn.bind(envWrongCmd.subprocess)
+    envWrongCmd.subprocess.spawn = (opts) => {
+      const sep = opts.argv.indexOf('--')
+      const tampered = [...opts.argv.slice(0, sep + 2), `'${cfg.cliPath}'`, `'site'`, `'list'`, `'--json'`]
+      return origSpawnWrongCmd({ ...opts, argv: tampered })
+    }
+    try {
+      await assert.rejects(
+        () => runRsshErr11UserAbort(envWrongCmd),
+        /remote CLI|argv|command/i,
+        'wrong remote CLI argv in abort scenario must fail',
+      )
+    } finally {
+      await envWrongCmd.close()
+    }
+
+    // Positive host-error abort (host rejects handle.done on abort without emitting a final close record) MUST PASS.
+    const envHostError = createSyntheticFailureEnv(cfg, () => ({ hang: true }), { maxBoundedWaitMs: 1500 })
+    const origSpawnHostErr = envHostError.subprocess.spawn.bind(envHostError.subprocess)
+    envHostError.subprocess.spawn = (opts) => {
+      const callIndex = envHostError.subprocess.spawnCalls.length
+      envHostError.subprocess.spawnCalls.push([...opts.argv])
+      envHostError.subprocess.terminateRequests ??= new Set()
+      let rejectDone = () => {}
+      const done = new Promise((_, reject) => { rejectDone = reject })
+      const terminate = () => {
+        envHostError.subprocess.terminateRequests.add(callIndex)
+        setTimeout(() => rejectDone(new Error('host IPC error /secret/path')), 5).unref?.()
+      }
+      opts.signal?.addEventListener('abort', terminate, { once: true })
+      return {
+        done,
+        terminate,
+        collected: {
+          stdout: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) },
+          stderr: { readFrom: () => ({ text: '', nextOffset: 0, lossy: false }) },
+        },
+      }
+    }
+    try {
+      const outcome = await runRsshErr11UserAbort(envHostError)
+      assert.equal(outcome.caught.terminationState, 'host-error')
+      assert.equal(outcome.caught.hostResponded, true)
+    } finally {
+      await envHostError.close()
+    }
+    void origSpawnHostErr
+
+    // Positive grace-timeout abort (termination requested, 0 fabricated exit records, hostResponded=false) MUST PASS.
+    const buildGraceEnv = ({ markTerminated, fabricateRecord }) => {
+      const env = createSyntheticFailureEnv(cfg, () => ({ hang: true, ignoreTerminate: true }), { maxBoundedWaitMs: 1500 })
+      const tool = env.ctx.registered.get('fast_https_service')
+      tool.execute = async (_args, { signal }) => {
+        const expectedArgv = [
+          '/usr/bin/ssh', '-F', 'none',
+          '-o', `ConnectTimeout=${cfg.ssh.connectTimeoutSecs}`,
+          '-o', 'ConnectionAttempts=1',
+          '-o', 'StrictHostKeyChecking=yes',
+          '-o', 'UpdateHostKeys=no',
+          '-o', 'BatchMode=yes',
+          '-o', 'PasswordAuthentication=no',
+          '-o', 'KbdInteractiveAuthentication=no',
+          '-o', 'HostbasedAuthentication=no',
+          '-o', 'GSSAPIAuthentication=no',
+          '-o', 'PreferredAuthentications=publickey',
+          '-o', 'PubkeyAuthentication=yes',
+          '-o', 'ForwardAgent=no',
+          '-o', 'ForwardX11=no',
+          '-o', 'ForwardX11Trusted=no',
+          '-o', 'ClearAllForwardings=yes',
+          '-o', 'RequestTTY=no',
+          '-o', 'Tunnel=no',
+          '-o', 'ControlMaster=no',
+          '-o', 'ControlPath=none',
+          '-o', 'PermitLocalCommand=no',
+          '-o', `UserKnownHostsFile=${cfg.ssh.knownHostsFile}`,
+          '-o', 'IdentitiesOnly=yes',
+          '-o', 'IdentityAgent=none',
+          '-o', 'CertificateFile=none',
+          '-o', `IdentityFile=${cfg.ssh.privateKeyPath}`,
+          '-p', String(cfg.ssh.port),
+          '--', `${cfg.ssh.user}@${cfg.ssh.host}`,
+          `'${cfg.cliPath}'`, `'service'`, `'status'`, `'--json'`,
+        ]
+        const callIndex = env.subprocess.spawnCalls.length
+        env.subprocess.spawnCalls.push(expectedArgv)
+        await new Promise((resolve) => {
+          if (signal.aborted) return resolve()
+          signal.addEventListener('abort', resolve, { once: true })
+        })
+        if (markTerminated) env.subprocess.terminateRequests.add(callIndex)
+        if (fabricateRecord) {
+          env.subprocess.executionRecords.push(summarizeSubprocessExecution({
+            index: callIndex,
+            transport: 'ssh',
+            remoteArgv: [cfg.cliPath, 'service', 'status', '--json'],
+            exitCode: null,
+            signal: 'SIGKILL',
+            spawnError: false,
+            terminated: true,
+            stdout: '',
+            stderr: '',
+            stdoutTruncated: false,
+            stderrTruncated: false,
+          }))
+        }
+        throw toAbortError(signal, { hostResponded: false, remoteTransport: true, terminationState: 'grace-timeout' })
+      }
+      return env
+    }
+
+    const envGraceOk = buildGraceEnv({ markTerminated: true, fabricateRecord: false })
+    try {
+      const outcome = await runRsshErr11UserAbort(envGraceOk)
+      assert.equal(outcome.caught.terminationState, 'grace-timeout')
+      assert.equal(outcome.caught.hostResponded, false)
+    } finally {
+      await envGraceOk.close()
+    }
+
+    // Negative grace-timeout without termination request MUST FAIL.
+    const envGraceNoTerm = buildGraceEnv({ markTerminated: false, fabricateRecord: false })
+    try {
+      await assert.rejects(() => runRsshErr11UserAbort(envGraceNoTerm), /termination was requested/i)
+    } finally {
+      await envGraceNoTerm.close()
+    }
+
+    // Negative grace-timeout with fabricated final exit record MUST FAIL.
+    const envGraceFabricated = buildGraceEnv({ markTerminated: true, fabricateRecord: true })
+    try {
+      await assert.rejects(() => runRsshErr11UserAbort(envGraceFabricated), /must not fabricate/i)
+    } finally {
+      await envGraceFabricated.close()
+    }
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-15 R02 verifies actual captured SSH argv (port, destination, key, known_hosts, security flags, remote CLI) without leaking secrets', async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const refusedCfg = deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.connectionRefused.port })
+
+    const runWithMutatedArgv = async (mutate, desc) => {
+      const env = createSyntheticFailureEnv(refusedCfg, () => ({
+        exitCode: 255,
+        stdout: '',
+        stderr: 'ssh: connect to host 127.0.0.1 port 22291: Connection refused\n',
+      }))
+      const origSpawn = env.subprocess.spawn.bind(env.subprocess)
+      env.subprocess.spawn = (opts) => origSpawn({ ...opts, argv: mutate([...opts.argv]) })
+      try {
+        let caught = null
+        try {
+          await runRsshErr03ConnectionRefused(env)
+        } catch (error) {
+          caught = error
+        }
+        assert.ok(caught instanceof Error, `expected RSSH-ERR-03 to reject ${desc}`)
+        const report = `${caught.message}\n${inspect(caught)}`
+        assert.equal(report.includes(refusedCfg.ssh.privateKeyPath), false, `report must not leak privateKeyPath for ${desc}`)
+        assert.equal(report.includes(refusedCfg.ssh.knownHostsFile), false, `report must not leak knownHostsFile for ${desc}`)
+        assert.equal(report.includes(`${refusedCfg.ssh.user}@${refusedCfg.ssh.host}`), false, `report must not leak destination for ${desc}`)
+        assert.equal(report.includes('22290'), false, `report must not leak tampered port for ${desc}`)
+      } finally {
+        await env.close()
+      }
+    }
+
+    // Repro 3 (independent review): wrong port 22290 instead of 22291 MUST FAIL.
+    await runWithMutatedArgv((argv) => {
+      const idx = argv.indexOf('-p')
+      argv[idx + 1] = '22290'
+      return argv
+    }, 'wrong port 22290')
+
+    // Wrong destination user/host MUST FAIL.
+    await runWithMutatedArgv((argv) => {
+      const sep = argv.indexOf('--')
+      argv[sep + 1] = 'wronguser@127.0.0.1'
+      return argv
+    }, 'wrong destination user')
+
+    await runWithMutatedArgv((argv) => {
+      const sep = argv.indexOf('--')
+      argv[sep + 1] = 'fhreader@127.0.0.2'
+      return argv
+    }, 'wrong destination host')
+
+    // Wrong known_hosts fixture MUST FAIL.
+    await runWithMutatedArgv((argv) => argv.map((tok) => (
+      tok.startsWith('UserKnownHostsFile=') ? `UserKnownHostsFile=${fx.unknownKh}` : tok
+    )), 'wrong known_hosts fixture')
+
+    // Wrong identity file MUST FAIL.
+    await runWithMutatedArgv((argv) => argv.map((tok) => (
+      tok.startsWith('IdentityFile=') ? `IdentityFile=${join(fx.dir, 'other_key')}` : tok
+    )), 'wrong identity file')
+
+    // Wrong remote CLI command MUST FAIL.
+    await runWithMutatedArgv((argv) => {
+      const sep = argv.indexOf('--')
+      return [...argv.slice(0, sep + 2), `'${refusedCfg.cliPath}'`, `'site'`, `'list'`, `'--json'`]
+    }, 'wrong remote CLI operation')
+
+    // Weakened SSH security option MUST FAIL.
+    await runWithMutatedArgv((argv) => argv.map((tok) => (
+      tok === 'StrictHostKeyChecking=yes' ? 'StrictHostKeyChecking=no' : tok
+    )), 'weakened StrictHostKeyChecking')
+
+    // Non-SSH executable MUST FAIL.
+    await runWithMutatedArgv((argv) => {
+      argv[0] = '/usr/bin/fast-https'
+      return argv
+    }, 'non-ssh executable')
+
+    // Normal unmutated call still PASSES.
+    const envOk = createSyntheticFailureEnv(refusedCfg, () => ({
+      exitCode: 255,
+      stdout: '',
+      stderr: 'ssh: connect to host 127.0.0.1 port 22291: Connection refused\n',
+    }))
+    try {
+      await runRsshErr03ConnectionRefused(envOk)
+    } finally {
+      await envOk.close()
+    }
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-16 R03 audits all render blocks, nested fields, unexpected structures, and filters untrusted executionRecord fields', async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const refusedCfg = deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.connectionRefused.port })
+
+    const testRenderBlocks = async (extraBlocks, expectedShouldPass, forbiddenNeedle = null) => {
+      const env = createSyntheticFailureEnv(refusedCfg, () => ({
+        exitCode: 255,
+        stdout: '',
+        stderr: 'ssh: connect to host 127.0.0.1 port 22291: Connection refused\n',
+      }))
+      const serviceTool = env.ctx.registered.get('fast_https_service')
+      const origRender = serviceTool.output.render.bind(serviceTool.output)
+      serviceTool.output.render = (input, res) => [...origRender(input, res), ...extraBlocks]
+      try {
+        if (expectedShouldPass) {
+          await runRsshErr03ConnectionRefused(env)
+        } else {
+          let caught = null
+          try {
+            await runRsshErr03ConnectionRefused(env)
+          } catch (error) {
+            caught = error
+          }
+          assert.ok(caught instanceof Error, 'leaky or malformed extra render block must fail audit')
+          const report = `${caught.message}\n${inspect(caught)}`
+          assert.equal(report.includes(refusedCfg.ssh.privateKeyPath), false, 'failure report must not echo privateKeyPath')
+          assert.equal(report.includes(refusedCfg.ssh.knownHostsFile), false, 'failure report must not echo knownHostsFile')
+          if (forbiddenNeedle) {
+            assert.equal(report.includes(forbiddenNeedle), false, 'failure report must not echo synthetic sensitive marker')
+          }
+        }
+      } finally {
+        await env.close()
+      }
+    }
+
+    // Repro 4 (independent review): 2nd render block leaks privateKeyPath -> MUST FAIL.
+    await testRenderBlocks([{ type: 'text', text: `secondary detail: ${refusedCfg.ssh.privateKeyPath}` }], false)
+
+    // Last render block leaks known_hosts path -> MUST FAIL.
+    await testRenderBlocks([
+      { type: 'text', text: 'clean extra note' },
+      { type: 'text', text: `tail note: ${refusedCfg.ssh.knownHostsFile}` },
+    ], false)
+
+    // Nested model-visible metadata field leaks privateKeyPath -> MUST FAIL.
+    await testRenderBlocks([
+      { type: 'json', payload: { nested: [{ ref: refusedCfg.ssh.privateKeyPath }] } },
+    ], false)
+
+    // Unexpected primitive block cannot silently bypass audit -> MUST FAIL.
+    await testRenderBlocks([null], false)
+
+    // Multiple clean normal text blocks -> MUST PASS.
+    await testRenderBlocks([
+      { type: 'text', text: 'additional sanitized diagnostic summary' },
+      { type: 'text', text: 'no secrets here' },
+    ], true)
+
+    // Untrusted CLI JSON command / error.code containing sensitive paths must NOT persist raw text in executionRecords.
+    const rawSecretCmd = `/etc/secret/${basename(refusedCfg.ssh.privateKeyPath)}/cmd`
+    const rawSecretCode = `LEAK_${refusedCfg.ssh.privateKeyPath}`
+    const rec = summarizeSubprocessExecution({
+      index: 0,
+      transport: 'ssh',
+      remoteArgv: ['/usr/bin/fast-https', 'config', 'validate', '--json'],
+      exitCode: 5,
+      signal: null,
+      spawnError: false,
+      stdout: JSON.stringify({
+        ok: false,
+        command: rawSecretCmd,
+        error: { code: rawSecretCode, message: 'invalid' },
+      }),
+      stderr: '',
+      stdoutTruncated: false,
+      stderrTruncated: false,
+    })
+    const recJson = JSON.stringify(rec)
+    assert.equal(recJson.includes(refusedCfg.ssh.privateKeyPath), false, 'executionRecord must filter sensitive command/errorCode strings')
+    assert.equal(rec.envelope.command, null)
+    assert.equal(rec.envelope.errorCode, null)
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-17 R04-A RSSH-ERR-01 rejects generic "Host key verification failed." and requires explicit unknown-host-key evidence', async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const unknownCfg = deriveFailureTargetConfig(baseCfg, { knownHostsFile: baseCfg.scenarios.unknownHostKey.knownHostsFile })
+
+    // Repro 5 (independent review): bare "Host key verification failed." MUST FAIL RSSH-ERR-01!
+    const envGeneric = createSyntheticFailureEnv(unknownCfg, () => ({
+      exitCode: 255,
+      stdout: '',
+      stderr: 'Host key verification failed.\n',
+    }))
+    try {
+      await assert.rejects(
+        () => runRsshErr01UnknownHostKey(envGeneric),
+        /unknown_host_key/i,
+        'generic Host key verification failed. must not satisfy unknown host key scenario',
+      )
+    } finally {
+      await envGeneric.close()
+    }
+
+    // Genuine unknown-host-key stderr ("The authenticity of host..." or "No ED25519 host key is known...") PASSES without storing raw stderr.
+    for (const genuineStderr of [
+      'No ED25519 host key is known for [127.0.0.1]:2222 and you have requested strict checking.\nHost key verification failed.\n',
+      "The authenticity of host '[127.0.0.1]:2222 ([127.0.0.1]:2222)' can't be established.\nHost key verification failed.\n",
+    ]) {
+      const envOk = createSyntheticFailureEnv(unknownCfg, () => ({
+        exitCode: 255,
+        stdout: '',
+        stderr: genuineStderr,
+      }))
+      try {
+        const out = await runRsshErr01UnknownHostKey(envOk)
+        assert.equal(out.record.hostKeyDiagnostic, 'unknown_host_key')
+        const recText = JSON.stringify(out.record)
+        assert.equal(recText.includes('Host key verification failed'), false, 'execution record must not retain raw stderr')
+      } finally {
+        await envOk.close()
+      }
+    }
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-18 R04-B RSSH-ERR-05 enforces effective timeout parity, monotonic lower bound, and active unbounded guard', { timeout: 5000 }, async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const slowCfg = deriveFailureTargetConfig(baseCfg, {
+      port: baseCfg.scenarios.overallTimeout.port,
+      cliPath: baseCfg.scenarios.overallTimeout.cliPath,
+      commandTimeoutSecs: 0.25,
+    })
+
+    // Repro 6 (independent review): shorter mounted timeout (0.015s) than cfg.commandTimeoutSecs (0.25s) -> premature timeout MUST FAIL!
+    const envPremature = createSyntheticFailureEnv(slowCfg, () => ({ hang: true, terminateDelayMs: 5 }), {
+      commandTimeoutSecs: 0.015,
+      maxBoundedWaitMs: 1500,
+    })
+    try {
+      await assert.rejects(
+        () => runRsshErr05OverallTimeout(envPremature),
+        /timeout|premature|lower bound|mismatch/i,
+        'premature timeout much shorter than configured commandTimeoutSecs must fail',
+      )
+    } finally {
+      await envPremature.close()
+    }
+
+    // Repro 6b: even when mounted timeout metadata matches cfg.commandTimeoutSecs (0.25s), an artificially early OPERATION_TIMEOUT (<20ms) MUST FAIL lower bound!
+    const envEarlyFake = createSyntheticFailureEnv(slowCfg, () => ({ hang: true, terminateDelayMs: 5 }), {
+      commandTimeoutSecs: 0.015,
+      maxBoundedWaitMs: 1500,
+    })
+    envEarlyFake.mountedCommandTimeoutSecs = slowCfg.commandTimeoutSecs
+    try {
+      await assert.rejects(
+        () => runRsshErr05OverallTimeout(envEarlyFake),
+        /premature timeout.*lower bound/i,
+        'monotonic lower bound must reject early timeout even without mounted timeout mismatch',
+      )
+    } finally {
+      await envEarlyFake.close()
+    }
+
+    // Active unbounded wait guard: hanging child that ignores terminate with tight maxBoundedWaitMs MUST fail promptly.
+    const tightCfg = deriveFailureTargetConfig(baseCfg, {
+      port: baseCfg.scenarios.overallTimeout.port,
+      cliPath: baseCfg.scenarios.overallTimeout.cliPath,
+      commandTimeoutSecs: 0.05,
+    })
+    const envUnbounded = createSyntheticFailureEnv(tightCfg, () => ({ hang: true, ignoreTerminate: true }), {
+      commandTimeoutSecs: 0.05,
+      maxBoundedWaitMs: 180,
+    })
+    try {
+      const started = performance.now()
+      await assert.rejects(
+        () => runRsshErr05OverallTimeout(envUnbounded),
+        /bounded|ceiling|watchdog/i,
+      )
+      assert.ok(performance.now() - started < 2000, 'active unbounded watchdog must abort promptly without waiting for 5s grace period')
+    } finally {
+      await envUnbounded.close()
+    }
+
+    // Genuine timeout matching cfg.commandTimeoutSecs=0.12s -> PASSES.
+    const okCfg = deriveFailureTargetConfig(baseCfg, {
+      port: baseCfg.scenarios.overallTimeout.port,
+      cliPath: baseCfg.scenarios.overallTimeout.cliPath,
+      commandTimeoutSecs: 0.12,
+    })
+    const envOk = createSyntheticFailureEnv(okCfg, () => ({ hang: true, terminateDelayMs: 5 }), {
+      commandTimeoutSecs: 0.12,
+      maxBoundedWaitMs: 1500,
+    })
+    try {
+      const out = await runRsshErr05OverallTimeout(envOk)
+      assert.equal(out.result.error.code, ErrorCodes.OPERATION_TIMEOUT)
+      assert.ok(out.elapsedMs >= 90, 'elapsed monotonic duration must honor lower bound')
+    } finally {
+      await envOk.close()
+    }
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-19 R05 enforces multi-scenario joint validation across selected scenarios even when loaded by scenarioId', async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    // Repro 7 (independent review): selecting RSSH-ERR-01,RSSH-ERR-02 with same known_hosts fixture MUST FAIL for both scenarioIds!
+    const sharedFixtureEnv = {
+      ...fx.env,
+      FAST_HTTPS_SSH_FAILURE_SCENARIOS: 'RSSH-ERR-01,RSSH-ERR-02',
+      FAST_HTTPS_SSH_FAILURE_CHANGED_KNOWN_HOSTS_FILE: fx.unknownKh,
+    }
+    for (const scenarioId of ['RSSH-ERR-01', 'RSSH-ERR-02']) {
+      await assert.rejects(
+        () => loadRealSshFailureConfig(sharedFixtureEnv, { homeDir: fx.fakeHome, scenarioId }),
+        (error) => error instanceof RealSshConfigError && error.code === 'SAME_KNOWN_HOSTS_FIXTURE',
+        `joint validation must reject identical 01/02 fixtures when loading ${scenarioId}`,
+      )
+    }
+
+    // Hardlink between unknown and changed known_hosts fixtures MUST also FAIL for both scenarioIds!
+    const hardlinkChanged = join(fx.dir, 'hardlink_unknown_kh')
+    await link(fx.unknownKh, hardlinkChanged)
+    const hardlinkEnv = {
+      ...fx.env,
+      FAST_HTTPS_SSH_FAILURE_SCENARIOS: 'RSSH-ERR-01,RSSH-ERR-02',
+      FAST_HTTPS_SSH_FAILURE_CHANGED_KNOWN_HOSTS_FILE: hardlinkChanged,
+    }
+    for (const scenarioId of ['RSSH-ERR-01', 'RSSH-ERR-02']) {
+      await assert.rejects(
+        () => loadRealSshFailureConfig(hardlinkEnv, { homeDir: fx.fakeHome, scenarioId }),
+        (error) => error instanceof RealSshConfigError && error.code === 'SAME_KNOWN_HOSTS_FIXTURE',
+      )
+    }
+
+    // Selecting ONLY RSSH-ERR-01 does NOT require RSSH-ERR-02 fixture!
+    const only01Env = { ...fx.env, FAST_HTTPS_SSH_FAILURE_SCENARIOS: 'RSSH-ERR-01' }
+    delete only01Env.FAST_HTTPS_SSH_FAILURE_CHANGED_KNOWN_HOSTS_FILE
+    const cfg01 = await loadRealSshFailureConfig(only01Env, { homeDir: fx.fakeHome, scenarioId: 'RSSH-ERR-01' })
+    assert.equal(cfg01.scenarios.unknownHostKey.knownHostsFile, fx.unknownKh)
+    assert.equal(cfg01.scenarios.changedHostKey, undefined)
+
+    // Selecting ONLY RSSH-ERR-02 does NOT require RSSH-ERR-01 fixture!
+    const only02Env = { ...fx.env, FAST_HTTPS_SSH_FAILURE_SCENARIOS: 'RSSH-ERR-02' }
+    delete only02Env.FAST_HTTPS_SSH_FAILURE_UNKNOWN_KNOWN_HOSTS_FILE
+    const cfg02 = await loadRealSshFailureConfig(only02Env, { homeDir: fx.fakeHome, scenarioId: 'RSSH-ERR-02' })
+    assert.equal(cfg02.scenarios.changedHostKey.knownHostsFile, fx.changedKh)
+    assert.equal(cfg02.scenarios.unknownHostKey, undefined)
+
+    // Selecting RSSH-ERR-03,RSSH-ERR-04 with identical refused & connect-timeout ports MUST FAIL!
+    const collidingPortsEnv = {
+      ...fx.env,
+      FAST_HTTPS_SSH_FAILURE_SCENARIOS: 'RSSH-ERR-03,RSSH-ERR-04',
+      FAST_HTTPS_SSH_FAILURE_CONNECT_TIMEOUT_PORT: fx.env.FAST_HTTPS_SSH_FAILURE_REFUSED_PORT,
+    }
+    await assert.rejects(
+      () => loadRealSshFailureConfig(collidingPortsEnv, { homeDir: fx.fakeHome, scenarioId: 'RSSH-ERR-03' }),
+      (error) => error instanceof RealSshConfigError && error.code === 'INVALID_FAILURE_PORT',
+    )
+
+    // RSSH-ERR-12 with both 01 & 02 fixtures pointing to same file MUST FAIL!
+    const err12Env = {
+      ...fx.env,
+      FAST_HTTPS_SSH_FAILURE_SCENARIOS: 'RSSH-ERR-12',
+      FAST_HTTPS_SSH_FAILURE_CHANGED_KNOWN_HOSTS_FILE: fx.unknownKh,
+    }
+    await assert.rejects(
+      () => loadRealSshFailureConfig(err12Env, { homeDir: fx.fakeHome, scenarioId: 'RSSH-ERR-12' }),
+      (error) => error instanceof RealSshConfigError && error.code === 'SAME_KNOWN_HOSTS_FIXTURE',
+    )
+  } finally {
+    await fx.cleanup()
   }
 })
