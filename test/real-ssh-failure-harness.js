@@ -754,17 +754,52 @@ const REQUIRED_HARDENED_SSH_OPTIONS = Object.freeze({
 })
 
 const FORBIDDEN_SSH_FLAGS = new Set(['-i', '-N', '-L', '-R', '-D', '-W', '-t', '-tt', '-A', '-X', '-Y', '-J', '-f', '-M', '-S'])
+const ALLOWED_ISOLATED_SSH_OPTION_KEYS = new Set([
+  ...Object.keys(REQUIRED_HARDENED_SSH_OPTIONS),
+  'connecttimeout',
+  'identityfile',
+  'userknownhostsfile',
+])
+const SAFE_SSH_OPTION_KEY = /^[A-Za-z][A-Za-z0-9]*$/
+
+const BUILTIN_SAFE_PROTOTYPES = new Set([
+  Object.prototype,
+  Array.prototype,
+  Error.prototype,
+  TypeError.prototype,
+  RangeError.prototype,
+  SyntaxError.prototype,
+  ReferenceError.prototype,
+  URIError.prototype,
+  EvalError.prototype,
+  Map.prototype,
+  Set.prototype,
+  typeof DOMException === 'function' ? DOMException.prototype : Object.prototype,
+])
 
 /**
- * Strip optional surrounding double quotes used by OpenSSH `-o Keyword="path with space"`.
+ * Strip optional surrounding double quotes used by OpenSSH `-o Keyword="path with space"`,
+ * rejecting unbalanced or embedded quotes.
  *
  * @param {string} value
+ * @param {string} label
  * @returns {string}
  */
-function unquoteSshOptionValue(value) {
-  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
-    return value.slice(1, -1)
+function unquoteSshOptionValue(value, label) {
+  safeAssert(
+    typeof value === 'string' && value.length > 0 && !CONTROL_OR_LINE_BREAK.test(value),
+    `${label} ssh argv -o option value is invalid`,
+  )
+  if (value.startsWith('"') || value.endsWith('"')) {
+    safeAssert(
+      value.length >= 2 && value.startsWith('"') && value.endsWith('"'),
+      `${label} ssh argv -o option value has unbalanced quotes`,
+    )
+    const inner = value.slice(1, -1)
+    safeAssert(!inner.includes('"'), `${label} ssh argv -o option value contains embedded quotes`)
+    return inner
   }
+  safeAssert(!value.includes('"'), `${label} ssh argv -o option value contains unexpected quotes`)
   return value
 }
 
@@ -772,15 +807,20 @@ function unquoteSshOptionValue(value) {
  * Independent parser and verifier for a captured local `ssh` invocation argv.
  * Does NOT call production `sshArgv()` to build expectations; directly inspects
  * the captured executable, destination (`user@host`), `-p <port>`, `-F none`,
- * `-o IdentityFile`, `-o UserKnownHostsFile`, `-o ConnectTimeout`, mandatory
- * hardened security options, and single-quoted remote CLI arguments.
+ * a strictly closed whitelist of `-o` options (rejecting unauthorized extras,
+ * duplicates, target overrides, or malformed formats), and single-quoted remote
+ * CLI arguments.
+ *
+ * When `expectedRemoteArgv` is `null` (generic pre-spawn guard), still validates
+ * all closed SSH transport options and requires single-quoted remote tokens
+ * starting with `cfg.cliPath`.
  *
  * Uses `safeAssert` exclusively so failure reports never echo raw argv, paths,
  * ports, hosts, or usernames.
  *
  * @param {readonly string[] | undefined} argv
  * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} cfg
- * @param {readonly string[]} expectedRemoteArgv
+ * @param {readonly string[] | null} expectedRemoteArgv
  * @param {string} label
  */
 export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, label) {
@@ -819,11 +859,19 @@ export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, l
     } else if (token === '-o') {
       safeAssert(i + 1 < flagTokens.length, `${label} ssh argv -o flag is missing its option value`)
       const kv = flagTokens[++i]
+      safeAssert(typeof kv === 'string' && !CONTROL_OR_LINE_BREAK.test(kv), `${label} ssh argv -o option is invalid`)
       const eq = kv.indexOf('=')
       safeAssert(eq > 0 && eq < kv.length - 1, `${label} ssh argv -o option is malformed`)
-      const key = kv.slice(0, eq).toLowerCase()
-      const val = unquoteSshOptionValue(kv.slice(eq + 1))
+      const rawKey = kv.slice(0, eq)
+      safeAssert(SAFE_SSH_OPTION_KEY.test(rawKey), `${label} ssh argv -o option key has unexpected format`)
+      const key = rawKey.toLowerCase()
+      safeAssert(
+        ALLOWED_ISOLATED_SSH_OPTION_KEYS.has(key),
+        `${label} ssh argv contains unauthorized -o option`,
+      )
+      const val = unquoteSshOptionValue(kv.slice(eq + 1), label)
       const list = optionsMap.get(key) ?? []
+      safeAssert(list.length === 0, `${label} ssh argv contains duplicate -o option`)
       list.push(val)
       optionsMap.set(key, list)
     } else {
@@ -833,6 +881,10 @@ export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, l
 
   safeAssert(configFileFlags.length === 1 && configFileFlags[0] === 'none', `${label} ssh argv must enforce isolated "-F none"`)
   safeAssert(portFlags.length === 1 && portFlags[0] === String(cfg.ssh.port), `${label} ssh argv port did not match target failure port`)
+  safeAssert(
+    optionsMap.size === ALLOWED_ISOLATED_SSH_OPTION_KEYS.size,
+    `${label} ssh argv option set did not match closed isolated whitelist`,
+  )
 
   for (const [key, expectedVal] of Object.entries(REQUIRED_HARDENED_SSH_OPTIONS)) {
     const vals = optionsMap.get(key)
@@ -865,7 +917,7 @@ export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, l
     `${label} ssh argv destination user@host did not match configured target`,
   )
 
-  safeAssert(remoteTokens.length === expectedRemoteArgv.length, `${label} ssh argv remote command token count mismatch`)
+  safeAssert(remoteTokens.length > 0, `${label} ssh argv is missing remote CLI arguments`)
   const decodedRemote = remoteTokens.map((tok) => {
     safeAssert(
       typeof tok === 'string' && tok.length >= 2 && tok.startsWith("'") && tok.endsWith("'"),
@@ -873,16 +925,61 @@ export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, l
     )
     return tok.slice(1, -1).replaceAll("'\\''", "'")
   })
-  safeAssert(
-    stringListEquals(decodedRemote, expectedRemoteArgv),
-    `${label} ssh argv remote CLI path or command arguments did not match expected operation`,
-  )
+  if (expectedRemoteArgv !== null) {
+    safeAssert(
+      stringListEquals(decodedRemote, expectedRemoteArgv),
+      `${label} ssh argv remote CLI path or command arguments did not match expected operation`,
+    )
+  } else {
+    safeAssert(
+      decodedRemote.length >= 3 && decodedRemote[0] === cfg.cliPath,
+      `${label} ssh argv remote CLI executable did not match configured cliPath`,
+    )
+  }
+}
+
+/**
+ * Inspect whether an error was intentionally thrown by `safeAssert`.
+ *
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+function isSafeAssertionError(error) {
+  return error instanceof Error
+    && error.name === 'AssertionError'
+    && /** @type {{ code?: unknown }} */ (error).code === 'ERR_ASSERTION'
+    && /** @type {{ actual?: unknown }} */ (error).actual === false
+    && /** @type {{ expected?: unknown }} */ (error).expected === true
+}
+
+/**
+ * Verify that custom prototype links (above standard built-in prototypes) do
+ * not hide untrusted accessor properties.
+ *
+ * @param {object} obj
+ * @param {string} label
+ */
+function assertNoCustomPrototypeAccessors(obj, label) {
+  let proto = Object.getPrototypeOf(obj)
+  let depth = 0
+  while (proto !== null && !BUILTIN_SAFE_PROTOTYPES.has(proto)) {
+    depth += 1
+    safeAssert(depth <= 16, `${label} prototype chain depth exceeded safe audit limit`)
+    for (const key of Reflect.ownKeys(proto)) {
+      const desc = Object.getOwnPropertyDescriptor(proto, key)
+      if (desc && (typeof desc.get === 'function' || typeof desc.set === 'function')) {
+        safeAssert(false, `${label} contains an inherited accessor property that cannot be safely audited`)
+      }
+    }
+    proto = Object.getPrototypeOf(proto)
+  }
 }
 
 /**
  * Recursively collect every auditable string across an arbitrary model-visible
- * value (plain objects, arrays, nested metadata, Errors, Maps, Sets) while
- * rejecting opaque types that could silently bypass redaction checks.
+ * value using descriptor-first inspection (`Reflect.ownKeys` +
+ * `Object.getOwnPropertyDescriptor`) so untrusted getters are NEVER invoked.
+ * Conservatively rejects accessor properties, opaque types, and hostile traps.
  *
  * @param {unknown} value
  * @param {string} label
@@ -904,36 +1001,83 @@ function collectAuditableStrings(value, label, out, seen) {
   if (seen.has(obj)) return
   seen.add(obj)
 
+  assertNoCustomPrototypeAccessors(obj, label)
+
   if (obj instanceof Error) {
+    // Built-in Error / DOMException standard properties (name, message, stack).
     if (typeof obj.name === 'string') out.push(obj.name)
     if (typeof obj.message === 'string') out.push(obj.message)
     if (typeof obj.stack === 'string') out.push(obj.stack)
-    if ('cause' in obj && obj.cause !== undefined) {
-      collectAuditableStrings(obj.cause, label, out, seen)
-    }
-  }
-  if (Array.isArray(obj)) {
-    for (const item of obj) {
-      collectAuditableStrings(item, label, out, seen)
+    for (const key of Reflect.ownKeys(obj)) {
+      const desc = Object.getOwnPropertyDescriptor(obj, key)
+      if (!desc) continue
+      // Allow V8's built-in lazy stack getter on Error instances (already audited above).
+      if (key === 'stack' && typeof desc.get === 'function') continue
+      if (typeof desc.get === 'function' || typeof desc.set === 'function') {
+        safeAssert(false, `${label} contains an accessor property that cannot be safely audited`)
+      }
+      if (typeof key === 'string') out.push(key)
+      else if (typeof key === 'symbol' && typeof key.description === 'string') out.push(key.description)
+      collectAuditableStrings(desc.value, label, out, seen)
     }
     return
   }
+
+  if (Array.isArray(obj)) {
+    for (const key of Reflect.ownKeys(obj)) {
+      if (key === 'length') continue
+      const desc = Object.getOwnPropertyDescriptor(obj, key)
+      if (!desc) continue
+      if (typeof desc.get === 'function' || typeof desc.set === 'function') {
+        safeAssert(false, `${label} contains an array accessor property that cannot be safely audited`)
+      }
+      collectAuditableStrings(desc.value, label, out, seen)
+    }
+    return
+  }
+
   if (obj instanceof Map) {
-    for (const [k, v] of obj.entries()) {
+    for (const [k, v] of Map.prototype.entries.call(obj)) {
       collectAuditableStrings(k, label, out, seen)
       collectAuditableStrings(v, label, out, seen)
     }
-    return
-  }
-  if (obj instanceof Set) {
-    for (const item of obj.values()) {
-      collectAuditableStrings(item, label, out, seen)
+    for (const key of Reflect.ownKeys(obj)) {
+      const desc = Object.getOwnPropertyDescriptor(obj, key)
+      if (!desc) continue
+      if (typeof desc.get === 'function' || typeof desc.set === 'function') {
+        safeAssert(false, `${label} contains an accessor property that cannot be safely audited`)
+      }
+      if (typeof key === 'string') out.push(key)
+      collectAuditableStrings(desc.value, label, out, seen)
     }
     return
   }
-  for (const [key, val] of Object.entries(obj)) {
-    out.push(key)
-    collectAuditableStrings(val, label, out, seen)
+
+  if (obj instanceof Set) {
+    for (const item of Set.prototype.values.call(obj)) {
+      collectAuditableStrings(item, label, out, seen)
+    }
+    for (const key of Reflect.ownKeys(obj)) {
+      const desc = Object.getOwnPropertyDescriptor(obj, key)
+      if (!desc) continue
+      if (typeof desc.get === 'function' || typeof desc.set === 'function') {
+        safeAssert(false, `${label} contains an accessor property that cannot be safely audited`)
+      }
+      if (typeof key === 'string') out.push(key)
+      collectAuditableStrings(desc.value, label, out, seen)
+    }
+    return
+  }
+
+  for (const key of Reflect.ownKeys(obj)) {
+    const desc = Object.getOwnPropertyDescriptor(obj, key)
+    if (!desc) continue
+    if (typeof desc.get === 'function' || typeof desc.set === 'function') {
+      safeAssert(false, `${label} contains an accessor property that cannot be safely audited`)
+    }
+    if (typeof key === 'string') out.push(key)
+    else if (typeof key === 'symbol' && typeof key.description === 'string') out.push(key.description)
+    collectAuditableStrings(desc.value, label, out, seen)
   }
 }
 
@@ -943,8 +1087,8 @@ function collectAuditableStrings(value, label, out, seen) {
  * known_hosts paths, connection strings, OpenSSH flags, PEM headers, raw
  * OpenSSH diagnostics, unauthorized server IDs, or raw policy markers.
  *
- * Allows the plugin's own fixed sanitized host-key error summaries while
- * strictly forbidding raw OpenSSH stderr banners/lines.
+ * Uses descriptor-first traversal and converts any unexpected auditing error
+ * into a sanitized `safeAssert` failure without retaining raw messages or cause.
  *
  * @param {unknown} payload
  * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} cfg
@@ -954,18 +1098,13 @@ function collectAuditableStrings(value, label, out, seen) {
 export function assertNoFailureSensitiveLeak(payload, cfg, label, extraForbidden = []) {
   /** @type {string[]} */
   const fragments = []
-  collectAuditableStrings(payload, label, fragments, new Set())
-  let serialized = fragments.join('\n')
-  if (typeof payload !== 'string') {
-    try {
-      const jsonForm = JSON.stringify(payload)
-      if (typeof jsonForm === 'string') {
-        serialized = `${serialized}\n${jsonForm}`
-      }
-    } catch {
-      // Non-JSON-serializable Error/cyclic structures already collected above.
-    }
+  try {
+    collectAuditableStrings(payload, label, fragments, new Set())
+  } catch (error) {
+    if (isSafeAssertionError(error)) throw error
+    safeAssert(false, `${label} could not be safely audited due to an unexpected object error (details omitted)`)
   }
+  const serialized = fragments.join('\n')
 
   const forbiddenExact = [
     ['privateKeyPath', cfg.ssh.privateKeyPath],
@@ -1020,9 +1159,11 @@ export function assertNoFailureSensitiveLeak(payload, cfg, label, extraForbidden
 
 /**
  * Render tool output and audit the entire structured result and ALL rendered
- * output blocks (including nested properties) for sensitive leaks BEFORE any
- * business assertions run. Rejects malformed/unexpected render block shapes
- * so nothing can silently bypass auditing.
+ * output blocks (including nested properties and text block shape) for
+ * sensitive leaks BEFORE any business assertions run.
+ *
+ * Converts any exception thrown during `output.render` or structure inspection
+ * into a sanitized failure without retaining raw messages or `cause`.
  *
  * @param {object} tool
  * @param {Record<string, unknown>} args
@@ -1034,25 +1175,62 @@ export function assertNoFailureSensitiveLeak(payload, cfg, label, extraForbidden
  */
 function renderAndAuditFailureOutput(tool, args, result, cfg, label, extraForbidden = []) {
   assertNoFailureSensitiveLeak(result, cfg, `${label} result`, extraForbidden)
-  const rendered = tool.output.render(args, result)
+  let rendered
+  try {
+    rendered = tool.output.render(args, result)
+  } catch (error) {
+    if (isSafeAssertionError(error)) throw error
+    safeAssert(false, `${label} output.render threw an unexpected exception (details omitted)`)
+  }
   safeAssert(
     Array.isArray(rendered) && rendered.length > 0,
     `${label} output.render must return a non-empty array of output blocks`,
   )
   for (let i = 0; i < rendered.length; i += 1) {
-    const block = rendered[i]
+    let blockDesc
+    try {
+      blockDesc = Object.getOwnPropertyDescriptor(rendered, i)
+    } catch {
+      safeAssert(false, `${label} output.render block #${i} could not be safely inspected`)
+    }
+    safeAssert(
+      blockDesc !== undefined && !('get' in blockDesc && typeof blockDesc.get === 'function'),
+      `${label} output.render block #${i} must be an own data element`,
+    )
+    const block = blockDesc.value
     safeAssert(
       block !== null && typeof block === 'object' && !Array.isArray(block),
       `${label} output.render block #${i} must be a structured object`,
     )
     assertNoFailureSensitiveLeak(block, cfg, `${label} render block #${i}`, extraForbidden)
+
+    const typeDesc = Object.getOwnPropertyDescriptor(block, 'type')
+    if (typeDesc !== undefined) {
+      safeAssert(
+        typeof typeDesc.value === 'string' && typeDesc.value.length > 0,
+        `${label} output.render block #${i} type must be a non-empty string`,
+      )
+    }
+    const textDesc = Object.getOwnPropertyDescriptor(block, 'text')
+    if (typeDesc?.value === 'text' || i === 0) {
+      safeAssert(
+        textDesc !== undefined && typeof textDesc.value === 'string',
+        `${label} output.render text block #${i} must include a string text field`,
+      )
+    } else if (textDesc !== undefined) {
+      safeAssert(
+        typeof textDesc.value === 'string',
+        `${label} output.render block #${i} text field must be a string`,
+      )
+    }
   }
   assertNoFailureSensitiveLeak(rendered, cfg, `${label} full render output`, extraForbidden)
+  const primaryText = Object.getOwnPropertyDescriptor(rendered[0], 'text')?.value
   safeAssert(
-    typeof rendered[0]?.text === 'string' && rendered[0].text.length > 0,
+    typeof primaryText === 'string' && primaryText.length > 0,
     `${label} output.render primary block must contain a non-empty text string`,
   )
-  return rendered[0].text
+  return primaryText
 }
 
 /**

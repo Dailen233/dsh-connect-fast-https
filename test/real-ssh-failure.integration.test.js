@@ -20,6 +20,7 @@
 
 import { test } from 'node:test'
 import {
+  assertCapturedSshInvocationArgv,
   buildFailureLabServers,
   deriveFailureTargetConfig,
   getFailureScenarioSkipReason,
@@ -41,12 +42,20 @@ import { safeAssert } from './real-ssh-harness.js'
 import { createRealSubprocess, mountPluginForTest } from './real-subprocess-helper.js'
 
 /**
- * Mount a real-subprocess plugin instance for a single isolated failure target.
+ * Mount a real-subprocess plugin instance for a single isolated failure target,
+ * enforcing a pre-spawn SSH argv guard so unauthorized or mismatched SSH
+ * arguments fail before any child process starts.
  *
  * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} targetCfg
+ * @param {readonly string[] | null} [expectedRemoteArgv=null]
  */
-function createFailureEnv(targetCfg) {
-  const subprocess = createRealSubprocess({ allowedBareCommands: ['ssh'] })
+function createFailureEnv(targetCfg, expectedRemoteArgv = null) {
+  const subprocess = createRealSubprocess({
+    allowedBareCommands: ['ssh'],
+    beforeSpawn({ argv }) {
+      assertCapturedSshInvocationArgv(argv, targetCfg, expectedRemoteArgv, 'pre-spawn SSH failure guard')
+    },
+  })
   const ctx = mountPluginForTest({
     subprocess,
     config: {
@@ -75,9 +84,10 @@ function createFailureEnv(targetCfg) {
  *
  * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} targetCfg
  * @param {(env: ReturnType<typeof createFailureEnv>) => Promise<unknown>} runner
+ * @param {readonly string[] | null} [expectedRemoteArgv=null]
  */
-async function runWithDerivedFailureEnv(targetCfg, runner) {
-  const env = createFailureEnv(targetCfg)
+async function runWithDerivedFailureEnv(targetCfg, runner, expectedRemoteArgv = null) {
+  const env = createFailureEnv(targetCfg, expectedRemoteArgv)
   try {
     await runner(env)
   } finally {
@@ -86,16 +96,19 @@ async function runWithDerivedFailureEnv(targetCfg, runner) {
 }
 
 /**
- * Run one scenario cleanly with joint selected-scenario validation and cleanup.
+ * Run one scenario cleanly with joint selected-scenario validation, pre-spawn
+ * SSH argv guarding, and cleanup.
  *
  * @param {string} scenarioId
  * @param {(baseCfg: Awaited<ReturnType<typeof loadRealSshFailureConfig>>) => Awaited<ReturnType<typeof loadRealSshFailureConfig>>} deriveCfg
  * @param {(env: ReturnType<typeof createFailureEnv>) => Promise<unknown>} runner
+ * @param {(targetCfg: Awaited<ReturnType<typeof loadRealSshFailureConfig>>) => readonly string[]} [resolveExpectedRemoteArgv]
  */
-async function executeFailureScenario(scenarioId, deriveCfg, runner) {
+async function executeFailureScenario(scenarioId, deriveCfg, runner, resolveExpectedRemoteArgv) {
   const baseCfg = await loadRealSshFailureConfig(process.env, { scenarioId })
   const targetCfg = deriveCfg(baseCfg)
-  await runWithDerivedFailureEnv(targetCfg, runner)
+  const expectedRemoteArgv = resolveExpectedRemoteArgv ? resolveExpectedRemoteArgv(targetCfg) : null
+  await runWithDerivedFailureEnv(targetCfg, runner, expectedRemoteArgv)
 }
 
 test('RSSH-ERR-01 unknown SSH host key is rejected strictly without modifying known_hosts', {
@@ -108,6 +121,7 @@ test('RSSH-ERR-01 unknown SSH host key is rejected strictly without modifying kn
       knownHostsFile: cfg.scenarios.unknownHostKey.knownHostsFile,
     }),
     (env) => runRsshErr01UnknownHostKey(env),
+    (cfg) => [cfg.cliPath, 'service', 'version', '--json'],
   )
 })
 
@@ -121,6 +135,7 @@ test('RSSH-ERR-02 changed SSH host key is rejected strictly without updating kno
       knownHostsFile: cfg.scenarios.changedHostKey.knownHostsFile,
     }),
     (env) => runRsshErr02ChangedHostKey(env),
+    (cfg) => [cfg.cliPath, 'service', 'version', '--json'],
   )
 })
 
@@ -133,6 +148,7 @@ test('RSSH-ERR-03 isolated target connection refused returns CONNECTION_FAILED w
       port: cfg.scenarios.connectionRefused.port,
     }),
     (env) => runRsshErr03ConnectionRefused(env),
+    (cfg) => [cfg.cliPath, 'service', 'status', '--json'],
   )
 })
 
@@ -147,6 +163,7 @@ test('RSSH-ERR-04 SSH connect-phase timeout distinguishes connection failure fro
       commandTimeoutSecs: cfg.scenarios.connectTimeout.commandTimeoutSecs,
     }),
     (env) => runRsshErr04ConnectTimeout(env),
+    (cfg) => [cfg.cliPath, 'service', 'status', '--json'],
   )
 })
 
@@ -162,6 +179,7 @@ test('RSSH-ERR-05 plugin overall command timeout returns OPERATION_TIMEOUT with 
       commandTimeoutSecs: cfg.scenarios.overallTimeout.commandTimeoutSecs,
     }),
     (env) => runRsshErr05OverallTimeout(env),
+    (cfg) => [cfg.cliPath, ...cfg.scenarios.overallTimeout.actionSpec.cliArgs],
   )
 })
 
@@ -175,6 +193,7 @@ test('RSSH-ERR-06 missing remote CLI (exit 127) returns CLI_NOT_FOUND', {
       cliPath: cfg.scenarios.remoteCliMissing.cliPath,
     }),
     (env) => runRsshErr06RemoteCliMissing(env),
+    (cfg) => [cfg.cliPath, 'service', 'version', '--json'],
   )
 })
 
@@ -188,6 +207,7 @@ test('RSSH-ERR-07 non-executable remote CLI (exit 126) returns PERMISSION_DENIED
       cliPath: cfg.scenarios.remoteCliNotExecutable.cliPath,
     }),
     (env) => runRsshErr07RemoteCliNotExecutable(env),
+    (cfg) => [cfg.cliPath, 'service', 'version', '--json'],
   )
 })
 
@@ -200,6 +220,7 @@ test('RSSH-ERR-08 controlled remote execution policy denial returns COMMAND_NOT_
       port: cfg.scenarios.remotePolicyDenied.port,
     }),
     (env) => runRsshErr08RemotePolicyDenied(env),
+    (cfg) => [cfg.cliPath, ...cfg.scenarios.remotePolicyDenied.actionSpec.cliArgs],
   )
 })
 
@@ -212,6 +233,7 @@ test('RSSH-ERR-09 unclassified non-zero empty-stdout remote execution failure re
       port: cfg.scenarios.remoteUnknownFailure.port,
     }),
     (env) => runRsshErr09RemoteUnknownFailure(env),
+    (cfg) => [cfg.cliPath, ...cfg.scenarios.remoteUnknownFailure.actionSpec.cliArgs],
   )
 })
 
@@ -225,6 +247,7 @@ test('RSSH-ERR-10 valid Fast-Https CLI business error preserves official code an
       cliPath: cfg.scenarios.businessError.cliPath,
     }),
     (env) => runRsshErr10BusinessError(env),
+    (cfg) => [cfg.cliPath, 'config', 'validate', '--json'],
   )
 })
 
@@ -238,6 +261,7 @@ test('RSSH-ERR-11 in-flight user abort preserves sanitized AbortError and real t
       cliPath: cfg.scenarios.userAbort.cliPath,
     }),
     (env) => runRsshErr11UserAbort(env),
+    (cfg) => [cfg.cliPath, 'service', 'status', '--json'],
   )
 })
 

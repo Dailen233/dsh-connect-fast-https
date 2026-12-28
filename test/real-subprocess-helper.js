@@ -31,24 +31,30 @@ const SAFE_ENVELOPE_COMMAND_ID = /^[a-z][a-z0-9_.-]{0,63}$/
 const SAFE_ENVELOPE_ERROR_CODE = /^[A-Z][A-Z0-9_]{1,63}$/
 
 const DIAG_HOST_KEY_CHANGED = /remote host identification has changed|host key for .* has changed|offending (?:\S+ )?key in/i
-const DIAG_UNKNOWN_HOST_KEY = /the authenticity of host .* can'?t be established|no [a-z0-9-]+ host key is known for|no matching host key|are you sure you want to continue connecting/i
+const DIAG_HOST_KEY_ALGORITHM_MISMATCH = /unable to negotiate with .* no matching host key type found|no matching host key type found/i
+const DIAG_UNKNOWN_HOST_KEY = /the authenticity of host .* can'?t be established|no [a-z0-9-]+ host key is known for\b/i
+const DIAG_CONFLICTING_SSH_FAILURE = /permission denied\s*\([^)]*(?:publickey|password|keyboard-interactive|gssapi|hostbased)[^)]*\)|connection refused|connection timed out|network is unreachable|no route to host/i
 const DIAG_GENERIC_HOST_KEY_FAILED = /host key verification failed/i
 
 /**
  * Independent, test-layer host-key diagnostic classifier that distinguishes
- * explicit unknown host key, changed host key, and generic host key
- * verification failures without retaining raw OpenSSH stderr.
+ * explicit unknown host key, changed host key, host-key algorithm negotiation
+ * mismatch, ambiguous mixed diagnostics, and generic host key verification
+ * failures without retaining raw OpenSSH stderr.
  *
  * @param {string | undefined} stderr
  * @param {boolean} stderrTruncated
- * @returns {'host_key_changed' | 'unknown_host_key' | 'host_key_generic_failure' | null}
+ * @returns {'host_key_changed' | 'host_key_algorithm_mismatch' | 'unknown_host_key' | 'host_key_ambiguous' | 'host_key_generic_failure' | null}
  */
 export function classifyHostKeyDiagnostic(stderr, stderrTruncated = false) {
   if (stderrTruncated) return null
   const text = String(stderr ?? '')
   if (text.length === 0) return null
   if (DIAG_HOST_KEY_CHANGED.test(text)) return 'host_key_changed'
-  if (DIAG_UNKNOWN_HOST_KEY.test(text)) return 'unknown_host_key'
+  if (DIAG_HOST_KEY_ALGORITHM_MISMATCH.test(text)) return 'host_key_algorithm_mismatch'
+  if (DIAG_UNKNOWN_HOST_KEY.test(text)) {
+    return DIAG_CONFLICTING_SSH_FAILURE.test(text) ? 'host_key_ambiguous' : 'unknown_host_key'
+  }
   if (DIAG_GENERIC_HOST_KEY_FAILED.test(text)) return 'host_key_generic_failure'
   return null
 }
@@ -303,6 +309,7 @@ export async function resolveRealExecutable(command, options = {}) {
  *   pathEnv?: string,
  *   env?: NodeJS.ProcessEnv,
  *   killGraceMs?: number,
+ *   beforeSpawn?: (info: { argv: readonly string[], cwd: string }) => void,
  * }} [options]
  */
 export function createRealSubprocess(options = {}) {
@@ -339,6 +346,9 @@ export function createRealSubprocess(options = {}) {
       signal?.throwIfAborted?.()
       if (!Array.isArray(argv) || argv.length === 0 || typeof argv[0] !== 'string' || !isAbsolute(argv[0])) {
         throw new Error('spawn requires an argv array starting with an absolute executable path')
+      }
+      if (typeof options.beforeSpawn === 'function') {
+        options.beforeSpawn({ argv: [...argv], cwd })
       }
       const callIndex = spawnCalls.length
       spawnCalls.push([...argv])

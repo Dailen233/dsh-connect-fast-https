@@ -17,6 +17,8 @@ import { inspect } from 'node:util'
 import { ErrorCodes } from '../lib/cli/errors.js'
 import { toAbortError } from '../lib/cli/spawn.js'
 import {
+  assertCapturedSshInvocationArgv,
+  assertNoFailureSensitiveLeak,
   buildFailureLabServers,
   deriveFailureTargetConfig,
   FAILURE_SCENARIO_IDS,
@@ -40,6 +42,8 @@ import {
 } from './real-ssh-failure-harness.js'
 import { RealSshConfigError } from './real-ssh-harness.js'
 import {
+  classifyHostKeyDiagnostic,
+  createRealSubprocess,
   extractRemoteArgv,
   mountPluginForTest,
   summarizeSubprocessExecution,
@@ -1517,6 +1521,308 @@ test('FAIL-HARNESS-19 R05 enforces multi-scenario joint validation across select
     await assert.rejects(
       () => loadRealSshFailureConfig(err12Env, { homeDir: fx.fakeHome, scenarioId: 'RSSH-ERR-12' }),
       (error) => error instanceof RealSshConfigError && error.code === 'SAME_KNOWN_HOSTS_FIXTURE',
+    )
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-20 R06 unknown host key diagnostic rejects algorithm negotiation failure, generic/changed/mixed/truncated diagnostics', async () => {
+  // 1. Direct classifyHostKeyDiagnostic positive & negative cases.
+  assert.equal(
+    classifyHostKeyDiagnostic('No ED25519 host key is known for [127.0.0.1]:2222 and you have requested strict checking.\nHost key verification failed.\n', false),
+    'unknown_host_key',
+  )
+  assert.equal(
+    classifyHostKeyDiagnostic("The authenticity of host '[127.0.0.1]:2222 ([127.0.0.1]:2222)' can't be established.\nHost key verification failed.\n", false),
+    'unknown_host_key',
+  )
+
+  // Algorithm negotiation failure MUST NOT classify as unknown_host_key.
+  const algoMismatchStderr = 'Unable to negotiate with 127.0.0.1 port 2222: no matching host key type found. Their offer: ssh-rsa\n'
+  assert.notEqual(classifyHostKeyDiagnostic(algoMismatchStderr, false), 'unknown_host_key')
+
+  // Generic host key failure, changed key, connection refused, truncated stderr, and mixed diagnostics MUST NOT classify as unknown_host_key.
+  assert.equal(classifyHostKeyDiagnostic('Host key verification failed.\n', false), 'host_key_generic_failure')
+  assert.equal(classifyHostKeyDiagnostic('REMOTE HOST IDENTIFICATION HAS CHANGED!\nNo ED25519 host key is known for [127.0.0.1]:2222\n', false), 'host_key_changed')
+  assert.notEqual(
+    classifyHostKeyDiagnostic('Unable to negotiate with 127.0.0.1 port 2222: no matching host key type found.\nNo ED25519 host key is known for [127.0.0.1]:2222\n', false),
+    'unknown_host_key',
+  )
+  assert.notEqual(
+    classifyHostKeyDiagnostic('No ED25519 host key is known for [127.0.0.1]:2222\nPermission denied (publickey).\n', false),
+    'unknown_host_key',
+  )
+  assert.equal(
+    classifyHostKeyDiagnostic('No ED25519 host key is known for [127.0.0.1]:2222\n', true),
+    null,
+  )
+  assert.equal(
+    classifyHostKeyDiagnostic('ssh: connect to host 127.0.0.1 port 2222: Connection refused\n', false),
+    null,
+  )
+
+  // 2. End-to-end RSSH-ERR-01 MUST reject algorithm negotiation failure, mixed diagnostics, and truncated stderr.
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const unknownCfg = deriveFailureTargetConfig(baseCfg, { knownHostsFile: baseCfg.scenarios.unknownHostKey.knownHostsFile })
+
+    for (const [desc, spec] of [
+      ['host key algorithm negotiation failure', { exitCode: 255, stdout: '', stderr: algoMismatchStderr }],
+      ['mixed algorithm mismatch + unknown line', { exitCode: 255, stdout: '', stderr: `${algoMismatchStderr}No ED25519 host key is known for [127.0.0.1]:2222\n` }],
+      ['truncated unknown host key stderr', { exitCode: 255, stdout: '', stderr: 'No ED25519 host key is known for [127.0.0.1]:2222\n', stderrTruncated: true }],
+    ]) {
+      const env = createSyntheticFailureEnv(unknownCfg, () => spec)
+      try {
+        await assert.rejects(
+          () => runRsshErr01UnknownHostKey(env),
+          /unknown_host_key/i,
+          `RSSH-ERR-01 must reject ${desc}`,
+        )
+      } finally {
+        await env.close()
+      }
+    }
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-21 R07 enforces closed SSH option whitelist, rejects extra/duplicate/override -o options, handles spaces/case, and blocks bad argv pre-spawn', async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const refusedCfg = deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.connectionRefused.port })
+    const expectedRemote = [refusedCfg.cliPath, 'service', 'status', '--json']
+
+    const buildValidArgv = (cfg, extraOpts = []) => [
+      '/usr/bin/ssh', '-F', 'none',
+      '-o', `ConnectTimeout=${cfg.ssh.connectTimeoutSecs}`,
+      '-o', 'ConnectionAttempts=1',
+      '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'UpdateHostKeys=no',
+      '-o', 'BatchMode=yes',
+      '-o', 'PasswordAuthentication=no',
+      '-o', 'KbdInteractiveAuthentication=no',
+      '-o', 'HostbasedAuthentication=no',
+      '-o', 'GSSAPIAuthentication=no',
+      '-o', 'PreferredAuthentications=publickey',
+      '-o', 'PubkeyAuthentication=yes',
+      '-o', 'ForwardAgent=no',
+      '-o', 'ForwardX11=no',
+      '-o', 'ForwardX11Trusted=no',
+      '-o', 'ClearAllForwardings=yes',
+      '-o', 'RequestTTY=no',
+      '-o', 'Tunnel=no',
+      '-o', 'ControlMaster=no',
+      '-o', 'ControlPath=none',
+      '-o', 'PermitLocalCommand=no',
+      '-o', `UserKnownHostsFile=${cfg.ssh.knownHostsFile.includes(' ') ? `"${cfg.ssh.knownHostsFile}"` : cfg.ssh.knownHostsFile}`,
+      '-o', 'IdentitiesOnly=yes',
+      '-o', 'IdentityAgent=none',
+      '-o', 'CertificateFile=none',
+      '-o', `IdentityFile=${cfg.ssh.privateKeyPath.includes(' ') ? `"${cfg.ssh.privateKeyPath}"` : cfg.ssh.privateKeyPath}`,
+      ...extraOpts,
+      '-p', String(cfg.ssh.port),
+      '--', `${cfg.ssh.user}@${cfg.ssh.host}`,
+      ...expectedRemote.map((arg) => `'${arg}'`),
+    ]
+
+    // 1. Valid baseline argv (and case-insensitive option keys + paths with spaces) PASSES.
+    assertCapturedSshInvocationArgv(buildValidArgv(refusedCfg), refusedCfg, expectedRemote, 'R07 baseline')
+    const spacedDir = join(fx.dir, 'dir with spaces')
+    await mkdir(spacedDir, { recursive: true })
+    const spacedKey = join(spacedDir, 'key file')
+    const spacedKh = join(spacedDir, 'known hosts file')
+    await writeFile(spacedKey, 'PLACEHOLDER\n', { mode: 0o600 })
+    await chmod(spacedKey, 0o600)
+    await writeFile(spacedKh, '[127.0.0.1]:22291 ssh-ed25519 AAAA\n')
+    const spacedCfg = Object.freeze({
+      ...refusedCfg,
+      ssh: Object.freeze({ ...refusedCfg.ssh, privateKeyPath: spacedKey, knownHostsFile: spacedKh }),
+    })
+    assertCapturedSshInvocationArgv(buildValidArgv(spacedCfg), spacedCfg, expectedRemote, 'R07 spaced paths')
+
+    // 2. Unauthorized extra -o options (HostName override, Port override, User override, ProxyCommand, ProxyJump, duplicate option) MUST FAIL!
+    const forbiddenExtraOpts = [
+      ['extra HostName override', ['-o', 'HostName=198.51.100.99']],
+      ['extra Port override', ['-o', 'Port=22290']],
+      ['extra User override', ['-o', 'User=root']],
+      ['extra ProxyCommand', ['-o', 'ProxyCommand=/bin/false']],
+      ['extra ProxyJump', ['-o', 'ProxyJump=bastion.example']],
+      ['extra LocalCommand', ['-o', 'LocalCommand=id']],
+      ['duplicate StrictHostKeyChecking', ['-o', 'StrictHostKeyChecking=yes']],
+      ['duplicate IdentityFile', ['-o', `IdentityFile=${refusedCfg.ssh.privateKeyPath}`]],
+      ['malformed option with spaces around key', ['-o', 'StrictHostKeyChecking =yes']],
+    ]
+    for (const [desc, extra] of forbiddenExtraOpts) {
+      let caught = null
+      try {
+        assertCapturedSshInvocationArgv(buildValidArgv(refusedCfg, extra), refusedCfg, expectedRemote, `R07 ${desc}`)
+      } catch (error) {
+        caught = error
+      }
+      assert.ok(caught instanceof Error, `closed whitelist must reject ${desc}`)
+      const report = `${caught.message}\n${inspect(caught)}`
+      assert.equal(report.includes('198.51.100.99'), false, `report must not leak override host for ${desc}`)
+      assert.equal(report.includes(refusedCfg.ssh.privateKeyPath), false, `report must not leak key path for ${desc}`)
+    }
+
+    // 3. Pre-spawn guard in createRealSubprocess blocks unauthorized argv BEFORE child_process.spawn executes!
+    let preSpawnChecked = false
+    const guardedSub = createRealSubprocess({
+      allowedBareCommands: ['ssh'],
+      beforeSpawn({ argv }) {
+        preSpawnChecked = true
+        assertCapturedSshInvocationArgv(argv, refusedCfg, expectedRemote, 'R07 pre-spawn')
+      },
+    })
+    try {
+      assert.throws(
+        () => guardedSub.spawn({
+          argv: buildValidArgv(refusedCfg, ['-o', 'HostName=198.51.100.99']),
+          cwd: process.cwd(),
+          stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
+        }),
+        /unauthorized -o option/i,
+      )
+      assert.equal(preSpawnChecked, true)
+      assert.equal(guardedSub.spawnCalls.length, 0, 'blocked argv must not record or launch a real child process')
+      assert.equal(guardedSub.activeCount, 0)
+    } finally {
+      await guardedSub.cleanup()
+    }
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-22 R08 validates all text render blocks, avoids invoking untrusted getters, and sanitizes audit/render exceptions', async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const refusedCfg = deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.connectionRefused.port })
+    const secretMarker = ['SYNTH', 'GETTER', 'SECRET', 'MARKER', '80808'].join('-')
+
+    const assertSanitizedFailure = (fn, desc) => {
+      let caught = null
+      try {
+        fn()
+      } catch (error) {
+        caught = error
+      }
+      assert.ok(caught instanceof Error, `expected failure for ${desc}`)
+      const report = `${caught.message}\n${caught.stack ?? ''}\n${inspect(caught)}`
+      assert.equal(report.includes(refusedCfg.ssh.privateKeyPath), false, `report leaked privateKeyPath for ${desc}`)
+      assert.equal(report.includes(refusedCfg.ssh.knownHostsFile), false, `report leaked knownHostsFile for ${desc}`)
+      assert.equal(report.includes(secretMarker), false, `report leaked secret marker for ${desc}`)
+      assert.equal('cause' in caught && caught.cause !== undefined, false, `sanitized error must not retain raw cause for ${desc}`)
+    }
+
+    const runWithCustomRender = async (renderOverride, shouldPass, desc) => {
+      const env = createSyntheticFailureEnv(refusedCfg, () => ({
+        exitCode: 255,
+        stdout: '',
+        stderr: 'ssh: connect to host 127.0.0.1 port 22291: Connection refused\n',
+      }))
+      const serviceTool = env.ctx.registered.get('fast_https_service')
+      const origRender = serviceTool.output.render.bind(serviceTool.output)
+      serviceTool.output.render = (input, res) => renderOverride(origRender(input, res))
+      try {
+        if (shouldPass) {
+          await runRsshErr03ConnectionRefused(env)
+        } else {
+          let caught = null
+          try {
+            await runRsshErr03ConnectionRefused(env)
+          } catch (error) {
+            caught = error
+          }
+          assert.ok(caught instanceof Error, `expected failure for ${desc}`)
+          const report = `${caught.message}\n${caught.stack ?? ''}\n${inspect(caught)}`
+          assert.equal(report.includes(refusedCfg.ssh.privateKeyPath), false, `report leaked privateKeyPath for ${desc}`)
+          assert.equal(report.includes(refusedCfg.ssh.knownHostsFile), false, `report leaked knownHostsFile for ${desc}`)
+          assert.equal(report.includes(secretMarker), false, `report leaked secret marker for ${desc}`)
+          assert.equal('cause' in caught && caught.cause !== undefined, false, `sanitized error must not retain raw cause for ${desc}`)
+        }
+      } finally {
+        await env.close()
+      }
+    }
+
+    // 1. Subsequent render block { type: 'text' } missing text MUST FAIL!
+    await runWithCustomRender(
+      (blocks) => [...blocks, { type: 'text' }],
+      false,
+      'subsequent text block missing text',
+    )
+
+    // 2. Subsequent render block with wrong text type (number/null) MUST FAIL!
+    await runWithCustomRender(
+      (blocks) => [...blocks, { type: 'text', text: 12345 }],
+      false,
+      'subsequent text block with numeric text',
+    )
+
+    // 3. Throwing getter carrying privateKeyPath MUST FAIL without invoking getter and without leaking path!
+    let getterInvoked = false
+    const getterBlock = { type: 'text' }
+    Object.defineProperty(getterBlock, 'text', {
+      enumerable: true,
+      get() {
+        getterInvoked = true
+        throw new Error(`getter boom ${refusedCfg.ssh.privateKeyPath} ${secretMarker}`)
+      },
+    })
+    assertSanitizedFailure(
+      () => assertNoFailureSensitiveLeak(getterBlock, refusedCfg, 'R08 getter object'),
+      'direct throwing getter object',
+    )
+    assert.equal(getterInvoked, false, 'descriptor-first audit must reject accessor properties without invoking untrusted getters')
+
+    await runWithCustomRender(
+      (blocks) => [...blocks, getterBlock],
+      false,
+      'render block with throwing getter',
+    )
+    assert.equal(getterInvoked, false, 'render audit must not invoke untrusted getter')
+
+    // 4. Render function itself throwing unsanitized Error with privateKeyPath MUST convert to sanitized error!
+    await runWithCustomRender(
+      () => {
+        const err = new Error(`render crashed near ${refusedCfg.ssh.privateKeyPath} ${secretMarker}`)
+        err.cause = new Error(`inner cause ${refusedCfg.ssh.knownHostsFile}`)
+        throw err
+      },
+      false,
+      'render function throwing sensitive error',
+    )
+
+    // 5. Proxy whose ownKeys trap throws sensitive Error MUST convert to sanitized error!
+    const hostileProxy = new Proxy({}, {
+      ownKeys() {
+        throw new Error(`proxy trap leak ${refusedCfg.ssh.privateKeyPath} ${secretMarker}`)
+      },
+    })
+    assertSanitizedFailure(
+      () => assertNoFailureSensitiveLeak(hostileProxy, refusedCfg, 'R08 hostile proxy'),
+      'hostile proxy throwing in ownKeys',
+    )
+
+    // 6. Valid objects, arrays, Error, Map, Set, circular references, and multi-block renders STILL PASS!
+    const circular = { ok: true, list: ['a', 'b'], map: new Map([['k', 'v']]), set: new Set(['x']), err: new Error('safe error') }
+    circular.self = circular
+    assertNoFailureSensitiveLeak(circular, refusedCfg, 'R08 valid complex structures')
+
+    await runWithCustomRender(
+      (blocks) => [
+        ...blocks,
+        { type: 'text', text: 'second clean text block' },
+        { type: 'text', text: 'third clean text block' },
+      ],
+      true,
+      'valid multi-block text render',
     )
   } finally {
     await fx.cleanup()
