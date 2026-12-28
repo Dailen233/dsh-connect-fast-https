@@ -464,9 +464,9 @@ test('SKREG-09 host-layer duplicate provider error and pre-aborted signals are h
   const provider = providers.get('dsh-connect-fast-https').provider
   const ac = new AbortController()
   ac.abort(new Error('cancelled by test'))
-  assert.throws(() => provider.list({ signal: ac.signal }), /cancelled by test/)
-  assert.throws(() => provider.get({ name: 'fast-https-overview' }, { signal: ac.signal }), /cancelled by test/)
-  assert.equal(provider.get({ name: 'non-existent-skill' }), null)
+  await assert.rejects(() => provider.list({ signal: ac.signal }), /cancelled by test/)
+  await assert.rejects(() => provider.get({ name: 'fast-https-overview' }, { signal: ac.signal }), /cancelled by test/)
+  assert.equal(await provider.get({ name: 'non-existent-skill' }), undefined)
 
   dispose2()
   assert.equal(providers.size, 1)
@@ -722,4 +722,101 @@ test('SKREG-14 re-registration after cleanup failure works safely on fallback re
     assert.doesNotThrow(() => dispose2())
     assert.equal(providerDisposeCalls, 2)
   }
+})
+
+/**
+ * Mirrors `@deepseek-ai/dsh-skill`'s `waitWithAbort(promise, signal)` which
+ * calls `promise.then(...)` directly whenever `signal !== undefined`.
+ */
+function hostWaitWithAbort(promise, signal) {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason))
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      signal.removeEventListener('abort', onAbort)
+      reject(signal.reason instanceof Error ? signal.reason : new Error(String(signal.reason)))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then((value) => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(value)
+    }, (error) => {
+      signal.removeEventListener('abort', onAbort)
+      reject(error instanceof Error ? error : new Error(String(error)))
+    })
+  })
+}
+
+test('SKREG-15 provider.list() and provider.get() must return real Promises compatible with DSH waitWithAbort(promise, signal)', async () => {
+  const { createSkillProvider, loadBundledSkills } = await import('../lib/skills.js')
+  const provider = createSkillProvider(loadBundledSkills())
+  const { signal } = new AbortController()
+
+  const listReturn = provider.list({ signal })
+  assert.equal(typeof listReturn?.then, 'function', 'provider.list() must return a Promise/thenable')
+  assert.ok(listReturn instanceof Promise, 'provider.list() must return a Promise instance')
+  const observation = await hostWaitWithAbort(listReturn, signal)
+  assert.equal(observation.complete, true)
+  assert.equal(observation.candidates.length, 6)
+
+  for (const candidate of observation.candidates) {
+    const getReturn = provider.get(candidate, { signal })
+    assert.equal(typeof getReturn?.then, 'function', `provider.get(${candidate.name}) must return a Promise/thenable`)
+    assert.ok(getReturn instanceof Promise, `provider.get(${candidate.name}) must return a Promise instance`)
+    const loaded = await hostWaitWithAbort(getReturn, signal)
+    assert.ok(loaded, `provider.get(${candidate.name}) must resolve a SkillDefinition`)
+    assert.equal(loaded.name, candidate.name)
+    assert.equal(loaded.description, candidate.description)
+    assert.equal(loaded.provider, 'dsh-connect-fast-https')
+    assert.equal(loaded.source, 'bundled')
+    assert.equal(loaded.resourceBase, undefined)
+    assert.doesNotMatch(loaded.content, /^---\r?\n/)
+
+    const raw = readRawSkill(candidate.name)
+    const expectedBody = parseFrontmatterForTest(raw).body.replace(/^(?:\r?\n)+/, '').trimEnd()
+    assert.equal(loaded.content, expectedBody, `loaded body for ${candidate.name} must match packaged SKILL.md`)
+  }
+})
+
+test('SKREG-16 provider handles missing skills as undefined, aborts via rejected Promise, and survives unload/reload with live signals', async () => {
+  const host = createHostStub({ withSkills: true, providerMode: true })
+  const config = Config({ servers: [] })
+  apply(host.ctx, config)
+
+  const { signal } = new AbortController()
+  const provider = host.providers.get('dsh-connect-fast-https').provider
+
+  // Missing skill must resolve to undefined (matching DSH SkillRegistry.get `definition === void 0` check, not null).
+  const missingPromise = provider.get({ name: 'non-existent-skill', locator: 'non-existent-skill' }, { signal })
+  assert.ok(missingPromise instanceof Promise)
+  const missingResult = await hostWaitWithAbort(missingPromise, signal)
+  assert.equal(missingResult, undefined)
+
+  // Pre-aborted signal must return a rejected Promise (never throw synchronously before Promise creation).
+  const aborted = new AbortController()
+  aborted.abort(new Error('aborted by host'))
+  const abortedList = provider.list({ signal: aborted.signal })
+  assert.ok(abortedList instanceof Promise)
+  await assert.rejects(abortedList, /aborted by host/)
+
+  const abortedGet = provider.get({ name: 'fast-https-overview', locator: 'fast-https-overview' }, { signal: aborted.signal })
+  assert.ok(abortedGet instanceof Promise)
+  await assert.rejects(abortedGet, /aborted by host/)
+
+  // Unload removes provider; reload restores all 6 skills and keeps Promise contract intact.
+  host.teardown()
+  assert.equal(host.providers.size, 0)
+
+  apply(host.ctx, config)
+  const reloadedProvider = host.providers.get('dsh-connect-fast-https').provider
+  const reloadedObs = await hostWaitWithAbort(reloadedProvider.list({ signal }), signal)
+  assert.deepEqual(reloadedObs.candidates.map((c) => c.name).sort(), [...EXPECTED_SKILLS].sort())
+  for (const cand of reloadedObs.candidates) {
+    const def = await hostWaitWithAbort(reloadedProvider.get(cand, { signal }), signal)
+    assert.equal(def.name, cand.name)
+    assert.ok(def.content.length > 0)
+  }
+  host.teardown()
 })
