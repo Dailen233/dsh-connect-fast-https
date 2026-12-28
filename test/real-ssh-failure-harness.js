@@ -42,6 +42,7 @@ import {
   DEFAULT_SSH_COMMAND_TIMEOUT_SECS,
   DEFAULT_SSH_CONNECT_TIMEOUT_SECS,
   DEFAULT_SSH_SERVER_ID,
+  isInternalSafeAssertionError,
   isSameUnderlyingFile,
   OFFICIAL_CONFIG_TEST_EXIT_CODES,
   parseStrictIntEnv,
@@ -777,6 +778,10 @@ const BUILTIN_SAFE_PROTOTYPES = new Set([
   typeof DOMException === 'function' ? DOMException.prototype : Object.prototype,
 ])
 
+const BUILTIN_ERROR_STACK_DESC = Object.getOwnPropertyDescriptor(new Error(''), 'stack')
+const BUILTIN_ERROR_STACK_GETTER = BUILTIN_ERROR_STACK_DESC?.get
+const BUILTIN_ERROR_STACK_SETTER = BUILTIN_ERROR_STACK_DESC?.set
+
 /**
  * Strip optional surrounding double quotes used by OpenSSH `-o Keyword="path with space"`,
  * rejecting unbalanced or embedded quotes.
@@ -808,22 +813,24 @@ function unquoteSshOptionValue(value, label) {
  * Does NOT call production `sshArgv()` to build expectations; directly inspects
  * the captured executable, destination (`user@host`), `-p <port>`, `-F none`,
  * a strictly closed whitelist of `-o` options (rejecting unauthorized extras,
- * duplicates, target overrides, or malformed formats), and single-quoted remote
- * CLI arguments.
- *
- * When `expectedRemoteArgv` is `null` (generic pre-spawn guard), still validates
- * all closed SSH transport options and requires single-quoted remote tokens
- * starting with `cfg.cliPath`.
+ * duplicates, target overrides, or malformed formats), and exact single-quoted
+ * remote CLI arguments (`expectedRemoteArgv` is always mandatory).
  *
  * Uses `safeAssert` exclusively so failure reports never echo raw argv, paths,
  * ports, hosts, or usernames.
  *
  * @param {readonly string[] | undefined} argv
  * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} cfg
- * @param {readonly string[] | null} expectedRemoteArgv
+ * @param {readonly string[]} expectedRemoteArgv
  * @param {string} label
  */
 export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, label) {
+  safeAssert(
+    Array.isArray(expectedRemoteArgv)
+      && expectedRemoteArgv.length >= 3
+      && expectedRemoteArgv.every((arg) => typeof arg === 'string' && arg.length > 0),
+    `${label} requires explicit non-empty expectedRemoteArgv`,
+  )
   safeAssert(Array.isArray(argv) && argv.length >= 5, `${label} captured subprocess argv is missing or malformed`)
   const executable = argv[0]
   safeAssert(
@@ -917,7 +924,7 @@ export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, l
     `${label} ssh argv destination user@host did not match configured target`,
   )
 
-  safeAssert(remoteTokens.length > 0, `${label} ssh argv is missing remote CLI arguments`)
+  safeAssert(remoteTokens.length === expectedRemoteArgv.length, `${label} ssh argv remote command token count mismatch`)
   const decodedRemote = remoteTokens.map((tok) => {
     safeAssert(
       typeof tok === 'string' && tok.length >= 2 && tok.startsWith("'") && tok.endsWith("'"),
@@ -925,31 +932,10 @@ export function assertCapturedSshInvocationArgv(argv, cfg, expectedRemoteArgv, l
     )
     return tok.slice(1, -1).replaceAll("'\\''", "'")
   })
-  if (expectedRemoteArgv !== null) {
-    safeAssert(
-      stringListEquals(decodedRemote, expectedRemoteArgv),
-      `${label} ssh argv remote CLI path or command arguments did not match expected operation`,
-    )
-  } else {
-    safeAssert(
-      decodedRemote.length >= 3 && decodedRemote[0] === cfg.cliPath,
-      `${label} ssh argv remote CLI executable did not match configured cliPath`,
-    )
-  }
-}
-
-/**
- * Inspect whether an error was intentionally thrown by `safeAssert`.
- *
- * @param {unknown} error
- * @returns {boolean}
- */
-function isSafeAssertionError(error) {
-  return error instanceof Error
-    && error.name === 'AssertionError'
-    && /** @type {{ code?: unknown }} */ (error).code === 'ERR_ASSERTION'
-    && /** @type {{ actual?: unknown }} */ (error).actual === false
-    && /** @type {{ expected?: unknown }} */ (error).expected === true
+  safeAssert(
+    stringListEquals(decodedRemote, expectedRemoteArgv),
+    `${label} ssh argv remote CLI path or command arguments did not match expected operation`,
+  )
 }
 
 /**
@@ -973,6 +959,21 @@ function assertNoCustomPrototypeAccessors(obj, label) {
     }
     proto = Object.getPrototypeOf(proto)
   }
+}
+
+/**
+ * Check whether an own property descriptor on an `Error` instance is V8's
+ * authentic built-in lazy `stack` accessor (not a custom user getter/setter).
+ *
+ * @param {PropertyKey} key
+ * @param {PropertyDescriptor} desc
+ * @returns {boolean}
+ */
+function isBuiltinErrorStackAccessor(key, desc) {
+  return key === 'stack'
+    && typeof BUILTIN_ERROR_STACK_GETTER === 'function'
+    && desc.get === BUILTIN_ERROR_STACK_GETTER
+    && (desc.set === undefined || desc.set === BUILTIN_ERROR_STACK_SETTER)
 }
 
 /**
@@ -1004,21 +1005,44 @@ function collectAuditableStrings(value, label, out, seen) {
   assertNoCustomPrototypeAccessors(obj, label)
 
   if (obj instanceof Error) {
-    // Built-in Error / DOMException standard properties (name, message, stack).
-    if (typeof obj.name === 'string') out.push(obj.name)
-    if (typeof obj.message === 'string') out.push(obj.message)
-    if (typeof obj.stack === 'string') out.push(obj.stack)
+    // Descriptor-first pass: verify NO custom own getters exist on name,
+    // message, stack, or any other property BEFORE reading inherited built-in
+    // Error / DOMException properties.
+    let hasOwnName = false
+    let hasOwnMessage = false
+    let hasBuiltinStackGetter = false
+    /** @type {Array<{ key: PropertyKey, value: unknown }>} */
+    const ownDataEntries = []
+
     for (const key of Reflect.ownKeys(obj)) {
       const desc = Object.getOwnPropertyDescriptor(obj, key)
       if (!desc) continue
-      // Allow V8's built-in lazy stack getter on Error instances (already audited above).
-      if (key === 'stack' && typeof desc.get === 'function') continue
+      if (isBuiltinErrorStackAccessor(key, desc)) {
+        hasBuiltinStackGetter = true
+        continue
+      }
       if (typeof desc.get === 'function' || typeof desc.set === 'function') {
         safeAssert(false, `${label} contains an accessor property that cannot be safely audited`)
       }
+      if (key === 'name') hasOwnName = true
+      if (key === 'message') hasOwnMessage = true
+      ownDataEntries.push({ key, value: desc.value })
+    }
+
+    for (const { key, value: val } of ownDataEntries) {
       if (typeof key === 'string') out.push(key)
       else if (typeof key === 'symbol' && typeof key.description === 'string') out.push(key.description)
-      collectAuditableStrings(desc.value, label, out, seen)
+      collectAuditableStrings(val, label, out, seen)
+    }
+
+    // Safe to read built-in inherited Error / DOMException name, message, and
+    // V8's verified built-in stack getter now that all custom own/prototype
+    // accessors have been ruled out.
+    if (!hasOwnName && typeof obj.name === 'string') out.push(obj.name)
+    if (!hasOwnMessage && typeof obj.message === 'string') out.push(obj.message)
+    if (hasBuiltinStackGetter) {
+      const stackText = BUILTIN_ERROR_STACK_GETTER.call(obj)
+      if (typeof stackText === 'string') out.push(stackText)
     }
     return
   }
@@ -1101,7 +1125,7 @@ export function assertNoFailureSensitiveLeak(payload, cfg, label, extraForbidden
   try {
     collectAuditableStrings(payload, label, fragments, new Set())
   } catch (error) {
-    if (isSafeAssertionError(error)) throw error
+    if (isInternalSafeAssertionError(error)) throw error
     safeAssert(false, `${label} could not be safely audited due to an unexpected object error (details omitted)`)
   }
   const serialized = fragments.join('\n')
@@ -1178,59 +1202,72 @@ function renderAndAuditFailureOutput(tool, args, result, cfg, label, extraForbid
   let rendered
   try {
     rendered = tool.output.render(args, result)
-  } catch (error) {
-    if (isSafeAssertionError(error)) throw error
+  } catch {
+    // Unconditionally convert ANY exception thrown by external output.render
+    // (including native AssertionError) into a fixed sanitized failure.
     safeAssert(false, `${label} output.render threw an unexpected exception (details omitted)`)
   }
-  safeAssert(
-    Array.isArray(rendered) && rendered.length > 0,
-    `${label} output.render must return a non-empty array of output blocks`,
-  )
-  for (let i = 0; i < rendered.length; i += 1) {
-    let blockDesc
-    try {
-      blockDesc = Object.getOwnPropertyDescriptor(rendered, i)
-    } catch {
-      safeAssert(false, `${label} output.render block #${i} could not be safely inspected`)
-    }
-    safeAssert(
-      blockDesc !== undefined && !('get' in blockDesc && typeof blockDesc.get === 'function'),
-      `${label} output.render block #${i} must be an own data element`,
-    )
-    const block = blockDesc.value
-    safeAssert(
-      block !== null && typeof block === 'object' && !Array.isArray(block),
-      `${label} output.render block #${i} must be a structured object`,
-    )
-    assertNoFailureSensitiveLeak(block, cfg, `${label} render block #${i}`, extraForbidden)
 
-    const typeDesc = Object.getOwnPropertyDescriptor(block, 'type')
-    if (typeDesc !== undefined) {
+  try {
+    safeAssert(
+      Array.isArray(rendered),
+      `${label} output.render must return a non-empty array of output blocks`,
+    )
+    const lengthDesc = Object.getOwnPropertyDescriptor(rendered, 'length')
+    safeAssert(
+      lengthDesc !== undefined
+        && !('get' in lengthDesc && typeof lengthDesc.get === 'function')
+        && typeof lengthDesc.value === 'number'
+        && Number.isInteger(lengthDesc.value)
+        && lengthDesc.value > 0,
+      `${label} output.render must return a non-empty array of output blocks`,
+    )
+    const count = lengthDesc.value
+    for (let i = 0; i < count; i += 1) {
+      const blockDesc = Object.getOwnPropertyDescriptor(rendered, i)
       safeAssert(
-        typeof typeDesc.value === 'string' && typeDesc.value.length > 0,
-        `${label} output.render block #${i} type must be a non-empty string`,
+        blockDesc !== undefined && !('get' in blockDesc && typeof blockDesc.get === 'function'),
+        `${label} output.render block #${i} must be an own data element`,
       )
+      const block = blockDesc.value
+      safeAssert(
+        block !== null && typeof block === 'object' && !Array.isArray(block),
+        `${label} output.render block #${i} must be a structured object`,
+      )
+      assertNoFailureSensitiveLeak(block, cfg, `${label} render block #${i}`, extraForbidden)
+
+      const typeDesc = Object.getOwnPropertyDescriptor(block, 'type')
+      if (typeDesc !== undefined) {
+        safeAssert(
+          typeof typeDesc.value === 'string' && typeDesc.value.length > 0,
+          `${label} output.render block #${i} type must be a non-empty string`,
+        )
+      }
+      const textDesc = Object.getOwnPropertyDescriptor(block, 'text')
+      if (typeDesc?.value === 'text' || i === 0) {
+        safeAssert(
+          textDesc !== undefined && typeof textDesc.value === 'string',
+          `${label} output.render text block #${i} must include a string text field`,
+        )
+      } else if (textDesc !== undefined) {
+        safeAssert(
+          typeof textDesc.value === 'string',
+          `${label} output.render block #${i} text field must be a string`,
+        )
+      }
     }
-    const textDesc = Object.getOwnPropertyDescriptor(block, 'text')
-    if (typeDesc?.value === 'text' || i === 0) {
-      safeAssert(
-        textDesc !== undefined && typeof textDesc.value === 'string',
-        `${label} output.render text block #${i} must include a string text field`,
-      )
-    } else if (textDesc !== undefined) {
-      safeAssert(
-        typeof textDesc.value === 'string',
-        `${label} output.render block #${i} text field must be a string`,
-      )
-    }
+    assertNoFailureSensitiveLeak(rendered, cfg, `${label} full render output`, extraForbidden)
+    const firstBlock = Object.getOwnPropertyDescriptor(rendered, 0)?.value
+    const primaryText = firstBlock && Object.getOwnPropertyDescriptor(firstBlock, 'text')?.value
+    safeAssert(
+      typeof primaryText === 'string' && primaryText.length > 0,
+      `${label} output.render primary block must contain a non-empty text string`,
+    )
+    return primaryText
+  } catch (error) {
+    if (isInternalSafeAssertionError(error)) throw error
+    safeAssert(false, `${label} output.render result could not be safely audited (details omitted)`)
   }
-  assertNoFailureSensitiveLeak(rendered, cfg, `${label} full render output`, extraForbidden)
-  const primaryText = Object.getOwnPropertyDescriptor(rendered[0], 'text')?.value
-  safeAssert(
-    typeof primaryText === 'string' && primaryText.length > 0,
-    `${label} output.render primary block must contain a non-empty text string`,
-  )
-  return primaryText
 }
 
 /**
@@ -1857,4 +1894,196 @@ export async function runRsshErr12SensitiveProtectionAudit(checks, label = 'RSSH
   }
   safeAssert(completed.length === checks.length, `${label} did not complete all configured failure-path audits`)
   return { auditedCount: completed.length, scenarios: completed }
+}
+
+/**
+ * Single-source scenario plan definitions shared by standalone `RSSH-ERR-01..11`
+ * entries AND `RSSH-ERR-12` summary audits so target config derivation, exact
+ * pre-spawn `expectedRemoteArgv`, and post-execution verification never drift.
+ */
+const FAILURE_SCENARIO_PLAN_SPECS = Object.freeze({
+  'RSSH-ERR-01': Object.freeze({
+    configKey: 'unknownHostKey',
+    shortId: '01',
+    desc: 'unknown host key',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.unknownHostKey.port,
+      knownHostsFile: cfg.scenarios.unknownHostKey.knownHostsFile,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, 'service', 'version', '--json'],
+    run: (env, label) => runRsshErr01UnknownHostKey(env, label),
+  }),
+  'RSSH-ERR-02': Object.freeze({
+    configKey: 'changedHostKey',
+    shortId: '02',
+    desc: 'changed host key',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.changedHostKey.port,
+      knownHostsFile: cfg.scenarios.changedHostKey.knownHostsFile,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, 'service', 'version', '--json'],
+    run: (env, label) => runRsshErr02ChangedHostKey(env, label),
+  }),
+  'RSSH-ERR-03': Object.freeze({
+    configKey: 'connectionRefused',
+    shortId: '03',
+    desc: 'connection refused',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.connectionRefused.port,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, 'service', 'status', '--json'],
+    run: (env, label) => runRsshErr03ConnectionRefused(env, label),
+  }),
+  'RSSH-ERR-04': Object.freeze({
+    configKey: 'connectTimeout',
+    shortId: '04',
+    desc: 'SSH connect timeout',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.connectTimeout.port,
+      connectTimeoutSecs: cfg.scenarios.connectTimeout.connectTimeoutSecs,
+      commandTimeoutSecs: cfg.scenarios.connectTimeout.commandTimeoutSecs,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, 'service', 'status', '--json'],
+    run: (env, label) => runRsshErr04ConnectTimeout(env, label),
+  }),
+  'RSSH-ERR-05': Object.freeze({
+    configKey: 'overallTimeout',
+    shortId: '05',
+    desc: 'overall command timeout',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.overallTimeout.port,
+      cliPath: cfg.scenarios.overallTimeout.cliPath,
+      connectTimeoutSecs: cfg.scenarios.overallTimeout.connectTimeoutSecs,
+      commandTimeoutSecs: cfg.scenarios.overallTimeout.commandTimeoutSecs,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, ...targetCfg.scenarios.overallTimeout.actionSpec.cliArgs],
+    run: (env, label) => runRsshErr05OverallTimeout(env, label),
+  }),
+  'RSSH-ERR-06': Object.freeze({
+    configKey: 'remoteCliMissing',
+    shortId: '06',
+    desc: 'remote CLI missing (127)',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.remoteCliMissing.port,
+      cliPath: cfg.scenarios.remoteCliMissing.cliPath,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, 'service', 'version', '--json'],
+    run: (env, label) => runRsshErr06RemoteCliMissing(env, label),
+  }),
+  'RSSH-ERR-07': Object.freeze({
+    configKey: 'remoteCliNotExecutable',
+    shortId: '07',
+    desc: 'remote CLI not executable (126)',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.remoteCliNotExecutable.port,
+      cliPath: cfg.scenarios.remoteCliNotExecutable.cliPath,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, 'service', 'version', '--json'],
+    run: (env, label) => runRsshErr07RemoteCliNotExecutable(env, label),
+  }),
+  'RSSH-ERR-08': Object.freeze({
+    configKey: 'remotePolicyDenied',
+    shortId: '08',
+    desc: 'remote policy denied',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.remotePolicyDenied.port,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, ...targetCfg.scenarios.remotePolicyDenied.actionSpec.cliArgs],
+    run: (env, label) => runRsshErr08RemotePolicyDenied(env, label),
+  }),
+  'RSSH-ERR-09': Object.freeze({
+    configKey: 'remoteUnknownFailure',
+    shortId: '09',
+    desc: 'remote unknown execution failure',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.remoteUnknownFailure.port,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, ...targetCfg.scenarios.remoteUnknownFailure.actionSpec.cliArgs],
+    run: (env, label) => runRsshErr09RemoteUnknownFailure(env, label),
+  }),
+  'RSSH-ERR-10': Object.freeze({
+    configKey: 'businessError',
+    shortId: '10',
+    desc: 'valid CLI business error',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.businessError.port,
+      cliPath: cfg.scenarios.businessError.cliPath,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, 'config', 'validate', '--json'],
+    run: (env, label) => runRsshErr10BusinessError(env, label),
+  }),
+  'RSSH-ERR-11': Object.freeze({
+    configKey: 'userAbort',
+    shortId: '11',
+    desc: 'user abort',
+    derive: (cfg) => deriveFailureTargetConfig(cfg, {
+      port: cfg.scenarios.userAbort.port,
+      cliPath: cfg.scenarios.userAbort.cliPath,
+    }),
+    expectedRemoteArgv: (targetCfg) => [targetCfg.cliPath, 'service', 'status', '--json'],
+    run: (env, label) => runRsshErr11UserAbort(env, label),
+  }),
+})
+
+/**
+ * Build a unified, immutable execution plan for one failure scenario (`RSSH-ERR-01`..`11`).
+ *
+ * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} baseCfg
+ * @param {string} scenarioId
+ * @param {string | null} [labelPrefix=null]
+ */
+export function buildFailureScenarioPlan(baseCfg, scenarioId, labelPrefix = null) {
+  safeAssert(
+    Object.hasOwn(FAILURE_SCENARIO_PLAN_SPECS, scenarioId),
+    `Unknown failure scenario plan requested (${scenarioId})`,
+  )
+  const spec = FAILURE_SCENARIO_PLAN_SPECS[scenarioId]
+  safeAssert(
+    Boolean(baseCfg?.scenarios?.[spec.configKey]),
+    `${scenarioId} configuration is missing from loaded failure config`,
+  )
+  const targetCfg = spec.derive(baseCfg)
+  const expectedRemoteArgv = Object.freeze([...spec.expectedRemoteArgv(targetCfg)])
+  const label = labelPrefix ? `${labelPrefix}/${spec.shortId} ${spec.desc}` : `${scenarioId} ${spec.desc}`
+  return Object.freeze({
+    scenarioId,
+    label,
+    targetCfg,
+    expectedRemoteArgv,
+    run: (env) => spec.run(env, label),
+  })
+}
+
+/**
+ * Build the ordered list of unified scenario plans configured for `RSSH-ERR-12`
+ * summary auditing, guaranteeing identical target derivation and exact
+ * pre-spawn `expectedRemoteArgv` enforcement as standalone entries.
+ *
+ * @param {Awaited<ReturnType<typeof loadRealSshFailureConfig>>} baseCfg
+ */
+export function buildConfiguredFailureAuditPlans(baseCfg) {
+  const plans = []
+  for (const [scenarioId, spec] of Object.entries(FAILURE_SCENARIO_PLAN_SPECS)) {
+    if (baseCfg?.scenarios?.[spec.configKey]) {
+      plans.push(buildFailureScenarioPlan(baseCfg, scenarioId, 'RSSH-ERR-12'))
+    }
+  }
+  return Object.freeze(plans)
+}
+
+/**
+ * Build a strict `beforeSpawn` hook from a unified scenario plan so any
+ * unauthorized SSH option, target mismatch, or wrong remote CLI command is
+ * rejected BEFORE `child_process.spawn` executes.
+ *
+ * @param {ReturnType<typeof buildFailureScenarioPlan>} plan
+ */
+export function createFailurePreSpawnGuard(plan) {
+  safeAssert(
+    Boolean(plan?.targetCfg) && Array.isArray(plan?.expectedRemoteArgv) && plan.expectedRemoteArgv.length >= 3,
+    'createFailurePreSpawnGuard requires a valid scenario plan with explicit expectedRemoteArgv',
+  )
+  return ({ argv }) => {
+    assertCapturedSshInvocationArgv(argv, plan.targetCfg, plan.expectedRemoteArgv, `pre-spawn SSH guard (${plan.label})`)
+  }
 }

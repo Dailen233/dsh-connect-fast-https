@@ -84,24 +84,43 @@ export class RealSshConfigError extends Error {
   }
 }
 
+const INTERNAL_SAFE_ASSERT = Symbol('dsh-connect-fast-https.internal-safe-assert')
+
 /**
  * Boolean assertion that throws a fixed safe message with boolean
  * `actual: false, expected: true` so Node's `AssertionError` formatting never
  * leaks raw remote values, objects, error messages, paths, or SSH argv.
+ *
+ * Brands the error with an unforgeable private Symbol so catch barriers can
+ * distinguish internal safe assertions from untrusted external AssertionErrors.
  *
  * @param {unknown} condition
  * @param {string} message
  */
 export function safeAssert(condition, message) {
   if (!condition) {
-    throw new assert.AssertionError({
+    const error = new assert.AssertionError({
       message,
       actual: false,
       expected: true,
       operator: '===',
       stackStartFn: safeAssert,
     })
+    Object.defineProperty(error, INTERNAL_SAFE_ASSERT, { value: true })
+    throw error
   }
+}
+
+/**
+ * Check whether an error originated from internal `safeAssert` rather than an
+ * untrusted external caller or `output.render` implementation.
+ *
+ * @param {unknown} error
+ * @returns {boolean}
+ */
+export function isInternalSafeAssertionError(error) {
+  return error instanceof Error
+    && /** @type {Record<symbol, unknown>} */ (error)[INTERNAL_SAFE_ASSERT] === true
 }
 
 /**

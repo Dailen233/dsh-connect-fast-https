@@ -19,7 +19,10 @@ import { toAbortError } from '../lib/cli/spawn.js'
 import {
   assertCapturedSshInvocationArgv,
   assertNoFailureSensitiveLeak,
+  buildConfiguredFailureAuditPlans,
   buildFailureLabServers,
+  buildFailureScenarioPlan,
+  createFailurePreSpawnGuard,
   deriveFailureTargetConfig,
   FAILURE_SCENARIO_IDS,
   getFailureScenarioSkipReason,
@@ -1823,6 +1826,203 @@ test('FAIL-HARNESS-22 R08 validates all text render blocks, avoids invoking untr
       ],
       true,
       'valid multi-block text render',
+    )
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-23 R07-B forbids loose null expectedRemoteArgv and enforces identical pre-spawn remote command guard across standalone and RSSH-ERR-12', async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const refusedCfg = deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.connectionRefused.port })
+
+    const wrongServiceVersionArgv = [
+      '/usr/bin/ssh', '-F', 'none',
+      '-o', `ConnectTimeout=${refusedCfg.ssh.connectTimeoutSecs}`,
+      '-o', 'ConnectionAttempts=1',
+      '-o', 'StrictHostKeyChecking=yes',
+      '-o', 'UpdateHostKeys=no',
+      '-o', 'BatchMode=yes',
+      '-o', 'PasswordAuthentication=no',
+      '-o', 'KbdInteractiveAuthentication=no',
+      '-o', 'HostbasedAuthentication=no',
+      '-o', 'GSSAPIAuthentication=no',
+      '-o', 'PreferredAuthentications=publickey',
+      '-o', 'PubkeyAuthentication=yes',
+      '-o', 'ForwardAgent=no',
+      '-o', 'ForwardX11=no',
+      '-o', 'ForwardX11Trusted=no',
+      '-o', 'ClearAllForwardings=yes',
+      '-o', 'RequestTTY=no',
+      '-o', 'Tunnel=no',
+      '-o', 'ControlMaster=no',
+      '-o', 'ControlPath=none',
+      '-o', 'PermitLocalCommand=no',
+      '-o', `UserKnownHostsFile=${refusedCfg.ssh.knownHostsFile}`,
+      '-o', 'IdentitiesOnly=yes',
+      '-o', 'IdentityAgent=none',
+      '-o', 'CertificateFile=none',
+      '-o', `IdentityFile=${refusedCfg.ssh.privateKeyPath}`,
+      '-p', String(refusedCfg.ssh.port),
+      '--', `${refusedCfg.ssh.user}@${refusedCfg.ssh.host}`,
+      `'${refusedCfg.cliPath}'`, `'service'`, `'version'`, `'--json'`,
+    ]
+
+    // 1. Passing null/undefined expectedRemoteArgv MUST FAIL instead of degrading to loose cliPath-only check!
+    for (const badExpected of [null, undefined, []]) {
+      assert.throws(
+        () => assertCapturedSshInvocationArgv(wrongServiceVersionArgv, refusedCfg, badExpected, 'R07-B null expectedRemoteArgv'),
+        /expectedRemoteArgv|expected remote/i,
+        'assertCapturedSshInvocationArgv must never silently accept null/empty expectedRemoteArgv',
+      )
+    }
+
+    // 2. Unified scenario plan builder produces identical targetCfg & expectedRemoteArgv for standalone and RSSH-ERR-12!
+    const standalone03 = buildFailureScenarioPlan(baseCfg, 'RSSH-ERR-03')
+    const auditPlans = buildConfiguredFailureAuditPlans(baseCfg)
+    const summary03 = auditPlans.find((p) => p.scenarioId === 'RSSH-ERR-03')
+    assert.ok(summary03, 'RSSH-ERR-12 audit plans must include configured RSSH-ERR-03')
+    assert.deepEqual(standalone03.expectedRemoteArgv, [refusedCfg.cliPath, 'service', 'status', '--json'])
+    assert.deepEqual(summary03.expectedRemoteArgv, standalone03.expectedRemoteArgv)
+    assert.equal(summary03.targetCfg.ssh.port, standalone03.targetCfg.ssh.port)
+
+    // Verify all 11 configured plans have explicit non-empty expectedRemoteArgv matching standalone plans.
+    assert.equal(auditPlans.length, 11)
+    for (const auditPlan of auditPlans) {
+      const standalonePlan = buildFailureScenarioPlan(baseCfg, auditPlan.scenarioId)
+      assert.deepEqual(auditPlan.expectedRemoteArgv, standalonePlan.expectedRemoteArgv)
+      assert.equal(auditPlan.targetCfg.ssh.port, standalonePlan.targetCfg.ssh.port)
+      assert.equal(auditPlan.targetCfg.ssh.knownHostsFile, standalonePlan.targetCfg.ssh.knownHostsFile)
+    }
+
+    // 3. Exact external repro: expected service status, actual service version -> BOTH standalone RSSH-ERR-03 AND RSSH-ERR-12/03 reject BEFORE spawning!
+    for (const [desc, plan] of [['standalone RSSH-ERR-03', standalone03], ['summary RSSH-ERR-12/03', summary03]]) {
+      const guardedSub = createRealSubprocess({
+        allowedBareCommands: ['ssh'],
+        beforeSpawn: createFailurePreSpawnGuard(plan),
+      })
+      try {
+        assert.throws(
+          () => guardedSub.spawn({
+            argv: wrongServiceVersionArgv,
+            cwd: process.cwd(),
+            stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
+          }),
+          /did not match expected operation/i,
+          `${desc} pre-spawn guard must reject wrong remote command (service version vs service status)`,
+        )
+        assert.equal(guardedSub.spawnCalls.length, 0, `${desc} must launch zero child processes on wrong remote command`)
+        assert.equal(guardedSub.activeCount, 0)
+      } finally {
+        await guardedSub.cleanup()
+      }
+    }
+
+    // Matching service status argv passes both standalone and summary pre-spawn guards.
+    const matchingServiceStatusArgv = [...wrongServiceVersionArgv.slice(0, -2), `'status'`, `'--json'`]
+    createFailurePreSpawnGuard(standalone03)({ argv: matchingServiceStatusArgv })
+    createFailurePreSpawnGuard(summary03)({ argv: matchingServiceStatusArgv })
+
+    // 4. Real failure integration entry must never allow expectedRemoteArgv to default to null.
+    const integrationSrc = await readFile(new URL('./real-ssh-failure.integration.test.js', import.meta.url), 'utf8')
+    assert.equal(
+      integrationSrc.includes('expectedRemoteArgv = null'),
+      false,
+      'real-ssh-failure.integration.test.js must not allow expectedRemoteArgv to default to null',
+    )
+  } finally {
+    await fx.cleanup()
+  }
+})
+
+test('FAIL-HARNESS-24 R08-B sanitizes external AssertionError from render, Array Proxy length trap, and custom Error getters without invoking them', async () => {
+  const fx = await createFailureFixtureEnv()
+  try {
+    const baseCfg = await loadRealSshFailureConfig(fx.env, { homeDir: fx.fakeHome })
+    const refusedCfg = deriveFailureTargetConfig(baseCfg, { port: baseCfg.scenarios.connectionRefused.port })
+    const secretMarker = ['SYNTH', 'R08B', 'SECRET', 'MARKER', '77665'].join('-')
+
+    const assertNoLeakInError = (caught, desc) => {
+      assert.ok(caught instanceof Error, `expected sanitized failure for ${desc}`)
+      const report = `${caught.message}\n${caught.stack ?? ''}\n${inspect(caught)}`
+      assert.equal(report.includes(refusedCfg.ssh.privateKeyPath), false, `report leaked privateKeyPath for ${desc}`)
+      assert.equal(report.includes(refusedCfg.ssh.knownHostsFile), false, `report leaked knownHostsFile for ${desc}`)
+      assert.equal(report.includes(secretMarker), false, `report leaked secret marker for ${desc}`)
+      assert.equal('cause' in caught && caught.cause !== undefined, false, `sanitized error must not retain cause for ${desc}`)
+    }
+
+    const runCustomRenderAndExpectSanitizedFailure = async (renderOverride, desc) => {
+      const env = createSyntheticFailureEnv(refusedCfg, () => ({
+        exitCode: 255,
+        stdout: '',
+        stderr: 'ssh: connect to host 127.0.0.1 port 22291: Connection refused\n',
+      }))
+      const serviceTool = env.ctx.registered.get('fast_https_service')
+      serviceTool.output.render = renderOverride
+      try {
+        let caught = null
+        try {
+          await runRsshErr03ConnectionRefused(env)
+        } catch (error) {
+          caught = error
+        }
+        assertNoLeakInError(caught, desc)
+      } finally {
+        await env.close()
+      }
+    }
+
+    // Repro 1: output.render throws native AssertionError with actual:false, expected:true and privateKeyPath in message!
+    await runCustomRenderAndExpectSanitizedFailure(() => {
+      throw new assert.AssertionError({
+        message: `external render assertion leaked ${refusedCfg.ssh.privateKeyPath} ${secretMarker}`,
+        actual: false,
+        expected: true,
+        operator: '===',
+      })
+    }, 'external AssertionError thrown by output.render')
+
+    // Repro 2: output.render returns an Array Proxy whose `length` trap throws sensitive Error!
+    await runCustomRenderAndExpectSanitizedFailure(() => new Proxy([], {
+      get(target, prop, receiver) {
+        if (prop === 'length') {
+          throw new Error(`proxy length trap leaked ${refusedCfg.ssh.privateKeyPath} ${secretMarker}`)
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    }), 'Array Proxy throwing in length getter')
+
+    // Repro 3: Error objects with custom own `message`, `name`, or `stack` getters MUST be rejected WITHOUT invoking them!
+    for (const propName of ['message', 'name', 'stack']) {
+      let customGetterInvoked = false
+      const hostileErr = new Error('benign initial message')
+      Object.defineProperty(hostileErr, propName, {
+        configurable: true,
+        enumerable: false,
+        get() {
+          customGetterInvoked = true
+          throw new Error(`custom Error.${propName} getter leaked ${refusedCfg.ssh.privateKeyPath} ${secretMarker}`)
+        },
+      })
+      let caught = null
+      try {
+        assertNoFailureSensitiveLeak(hostileErr, refusedCfg, `R08-B Error.${propName} getter`)
+      } catch (error) {
+        caught = error
+      }
+      assertNoLeakInError(caught, `Error with custom ${propName} getter`)
+      assert.equal(customGetterInvoked, false, `custom Error.${propName} getter must never be invoked during audit`)
+    }
+
+    // Positive compatibility: normal Error, TypeError, and DOMException (from toAbortError) still pass cleanly.
+    assertNoFailureSensitiveLeak(new Error('safe standard error'), refusedCfg, 'R08-B standard Error')
+    assertNoFailureSensitiveLeak(new TypeError('safe type error'), refusedCfg, 'R08-B standard TypeError')
+    assertNoFailureSensitiveLeak(
+      toAbortError(new AbortController().signal, { hostResponded: true, remoteTransport: true, terminationState: 'local-exited' }),
+      refusedCfg,
+      'R08-B DOMException AbortError',
     )
   } finally {
     await fx.cleanup()
