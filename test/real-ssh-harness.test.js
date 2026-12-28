@@ -1114,3 +1114,38 @@ test('HARNESS-14 R03 failure assertions never leak sensitive markers and RSSH-07
     await fx.cleanup()
   }
 })
+
+test('HARNESS-15 createRealSubprocess records exactly one final execution record when spawn fails with ENOENT', async () => {
+  const realSub = createRealSubprocess()
+  const missingBinary = join(tmpdir(), `fh-definitely-missing-binary-${process.pid}-${Date.now()}`)
+  try {
+    const handle = realSub.spawn({
+      argv: [missingBinary, '--version'],
+      cwd: process.cwd(),
+      stdio: { stdin: 'ignore', stdout: { maxBytes: 1024 }, stderr: { maxBytes: 1024 } },
+      graceMs: 100,
+    })
+
+    let rejectedError = null
+    try {
+      await handle.done
+    } catch (error) {
+      rejectedError = error
+    }
+
+    // Allow Node's trailing close event (after spawn error) to flush if still subscribed.
+    await new Promise((resolve) => setTimeout(resolve, 60))
+
+    assert.ok(rejectedError instanceof Error, 'spawn failure must reject handle.done')
+    assert.equal(rejectedError.code, 'ENOENT')
+    assert.equal(realSub.spawnCalls.length, 1, 'must record exactly one spawn call')
+    assert.equal(realSub.executionRecords.length, 1, 'spawn error + trailing close must produce exactly one execution record')
+    assert.equal(realSub.executionRecords[0].index, 0)
+    assert.equal(realSub.executionRecords[0].spawnError, true)
+    assert.equal(realSub.executionRecords[0].exitCode, null)
+    assert.equal(realSub.executionRecords[0].signal, null)
+    assert.equal(realSub.activeCount, 0, 'failed spawn must leave zero active child handles')
+  } finally {
+    await realSub.cleanup()
+  }
+})

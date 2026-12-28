@@ -21,11 +21,43 @@ import { access, stat } from 'node:fs/promises'
 import { basename, delimiter, isAbsolute, join } from 'node:path'
 import { apply, Config } from '../index.js'
 import { parseCliEnvelope } from '../lib/cli/envelope.js'
+import { classifySshFailure } from '../lib/cli/run.js'
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/
 const DEFAULT_MAX_BYTES = 262144
 const DEFAULT_GRACE_MS = 5000
 const FALLBACK_SYSTEM_BIN_DIRS = ['/usr/bin', '/bin', '/usr/local/bin']
+const SAFE_ENVELOPE_COMMAND_ID = /^[a-z][a-z0-9_.-]{0,63}$/
+const SAFE_ENVELOPE_ERROR_CODE = /^[A-Z][A-Z0-9_]{1,63}$/
+
+const DIAG_HOST_KEY_CHANGED = /remote host identification has changed|host key for .* has changed|offending (?:\S+ )?key in/i
+const DIAG_HOST_KEY_ALGORITHM_MISMATCH = /unable to negotiate with .* no matching host key type found|no matching host key type found/i
+const DIAG_UNKNOWN_HOST_KEY = /the authenticity of host .* can'?t be established|no [a-z0-9-]+ host key is known for\b/i
+const DIAG_CONFLICTING_SSH_FAILURE = /permission denied\s*\([^)]*(?:publickey|password|keyboard-interactive|gssapi|hostbased)[^)]*\)|connection refused|connection timed out|network is unreachable|no route to host/i
+const DIAG_GENERIC_HOST_KEY_FAILED = /host key verification failed/i
+
+/**
+ * Independent, test-layer host-key diagnostic classifier that distinguishes
+ * explicit unknown host key, changed host key, host-key algorithm negotiation
+ * mismatch, ambiguous mixed diagnostics, and generic host key verification
+ * failures without retaining raw OpenSSH stderr.
+ *
+ * @param {string | undefined} stderr
+ * @param {boolean} stderrTruncated
+ * @returns {'host_key_changed' | 'host_key_algorithm_mismatch' | 'unknown_host_key' | 'host_key_ambiguous' | 'host_key_generic_failure' | null}
+ */
+export function classifyHostKeyDiagnostic(stderr, stderrTruncated = false) {
+  if (stderrTruncated) return null
+  const text = String(stderr ?? '')
+  if (text.length === 0) return null
+  if (DIAG_HOST_KEY_CHANGED.test(text)) return 'host_key_changed'
+  if (DIAG_HOST_KEY_ALGORITHM_MISMATCH.test(text)) return 'host_key_algorithm_mismatch'
+  if (DIAG_UNKNOWN_HOST_KEY.test(text)) {
+    return DIAG_CONFLICTING_SSH_FAILURE.test(text) ? 'host_key_ambiguous' : 'unknown_host_key'
+  }
+  if (DIAG_GENERIC_HOST_KEY_FAILED.test(text)) return 'host_key_generic_failure'
+  return null
+}
 
 /**
  * Create a Node-style ENOENT error matching DSH / POSIX executable lookup failures.
@@ -86,7 +118,10 @@ export function extractRemoteArgv(argv) {
  *   exitCode: number | null,
  *   signal: string | null,
  *   spawnError: boolean,
+ *   spawnErrorCode?: string | null,
+ *   terminated?: boolean,
  *   stdout: string,
+ *   stderr?: string,
  *   stdoutTruncated: boolean,
  *   stderrTruncated: boolean,
  * }} input
@@ -94,6 +129,8 @@ export function extractRemoteArgv(argv) {
 export function summarizeSubprocessExecution(input) {
   const remoteArgv = Object.freeze([...(input.remoteArgv ?? [])])
   const commandKey = remoteArgv.length >= 3 ? `${remoteArgv[1]} ${remoteArgv[2]}` : ''
+  const trimmedStdout = String(input.stdout ?? '').trim()
+  const stdoutBlank = trimmedStdout.length === 0
 
   let parsedJson = false
   /** @type {string | null} */
@@ -112,13 +149,12 @@ export function summarizeSubprocessExecution(input) {
     && typeof input.exitCode === 'number'
     && !input.stdoutTruncated
   ) {
-    const text = String(input.stdout ?? '').trim()
-    if (text.length > 0) {
+    if (!stdoutBlank) {
       try {
-        const parsed = JSON.parse(text)
+        const parsed = JSON.parse(trimmedStdout)
         if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
           parsedJson = true
-          if (typeof parsed.command === 'string' && parsed.command.length > 0) {
+          if (typeof parsed.command === 'string' && SAFE_ENVELOPE_COMMAND_ID.test(parsed.command)) {
             rawCommand = parsed.command
           }
         }
@@ -128,7 +164,7 @@ export function summarizeSubprocessExecution(input) {
     }
 
     if (parsedJson) {
-      const envelope = parseCliEnvelope(text, {
+      const envelope = parseCliEnvelope(trimmedStdout, {
         command: commandKey,
         exitCode: input.exitCode,
       })
@@ -140,10 +176,35 @@ export function summarizeSubprocessExecution(input) {
           if (typeof dataObj.valid === 'boolean') {
             valid = dataObj.valid
           }
-        } else if (!envelope.ok && typeof envelope.error?.code === 'string') {
+        } else if (!envelope.ok && typeof envelope.error?.code === 'string' && SAFE_ENVELOPE_ERROR_CODE.test(envelope.error.code)) {
           errorCode = envelope.error.code
         }
       }
+    }
+  }
+
+  /** @type {string | null} */
+  let sshFailureCategory = null
+  /** @type {'host_key_changed' | 'unknown_host_key' | 'host_key_generic_failure' | null} */
+  let hostKeyDiagnostic = null
+  if (
+    input.transport === 'ssh'
+    && !input.spawnError
+    && input.signal === null
+    && typeof input.exitCode === 'number'
+    && input.exitCode !== 0
+    && !input.stdoutTruncated
+    && parseFailed
+  ) {
+    const classified = classifySshFailure({
+      exitCode: input.exitCode,
+      stdout: input.stdout,
+      stderr: input.stderr ?? '',
+      stderrTruncated: Boolean(input.stderrTruncated),
+    })
+    sshFailureCategory = classified?.category ?? null
+    if (input.exitCode === 255) {
+      hostKeyDiagnostic = classifyHostKeyDiagnostic(input.stderr, Boolean(input.stderrTruncated))
     }
   }
 
@@ -155,8 +216,13 @@ export function summarizeSubprocessExecution(input) {
     exitCode: typeof input.exitCode === 'number' ? input.exitCode : null,
     signal: typeof input.signal === 'string' ? input.signal : null,
     spawnError: Boolean(input.spawnError),
+    spawnErrorCode: input.spawnError && typeof input.spawnErrorCode === 'string' ? input.spawnErrorCode : null,
+    terminated: Boolean(input.terminated),
+    stdoutBlank,
     stdoutTruncated: Boolean(input.stdoutTruncated),
     stderrTruncated: Boolean(input.stderrTruncated),
+    sshFailureCategory,
+    hostKeyDiagnostic,
     envelope: Object.freeze({
       parsedJson,
       parseFailed,
@@ -243,6 +309,7 @@ export async function resolveRealExecutable(command, options = {}) {
  *   pathEnv?: string,
  *   env?: NodeJS.ProcessEnv,
  *   killGraceMs?: number,
+ *   beforeSpawn?: (info: { argv: readonly string[], cwd: string }) => void,
  * }} [options]
  */
 export function createRealSubprocess(options = {}) {
@@ -252,6 +319,8 @@ export function createRealSubprocess(options = {}) {
   const spawnCalls = []
   /** @type {ReturnType<typeof summarizeSubprocessExecution>[]} */
   const executionRecords = []
+  /** @type {Set<number>} */
+  const terminateRequests = new Set()
   /** @type {Set<{ child: import('node:child_process').ChildProcess, done: Promise<unknown>, forceKill: () => void }>} */
   const active = new Set()
 
@@ -259,6 +328,7 @@ export function createRealSubprocess(options = {}) {
     resolveCalls,
     spawnCalls,
     executionRecords,
+    terminateRequests,
     get activeCount() {
       return active.size
     },
@@ -276,6 +346,9 @@ export function createRealSubprocess(options = {}) {
       signal?.throwIfAborted?.()
       if (!Array.isArray(argv) || argv.length === 0 || typeof argv[0] !== 'string' || !isAbsolute(argv[0])) {
         throw new Error('spawn requires an argv array starting with an absolute executable path')
+      }
+      if (typeof options.beforeSpawn === 'function') {
+        options.beforeSpawn({ argv: [...argv], cwd })
       }
       const callIndex = spawnCalls.length
       spawnCalls.push([...argv])
@@ -353,6 +426,7 @@ export function createRealSubprocess(options = {}) {
       /** @type {ReturnType<typeof setTimeout> | undefined} */
       let killTimer
       let settled = false
+      let terminatedByCaller = false
 
       const clearKillTimer = () => {
         if (killTimer !== undefined) {
@@ -364,6 +438,8 @@ export function createRealSubprocess(options = {}) {
       const forceKill = () => {
         clearKillTimer()
         if (!settled && child.exitCode === null && child.signalCode === null) {
+          terminatedByCaller = true
+          terminateRequests.add(callIndex)
           try {
             child.kill('SIGKILL')
           } catch {
@@ -374,6 +450,8 @@ export function createRealSubprocess(options = {}) {
 
       const terminate = () => {
         if (settled || child.exitCode !== null || child.signalCode !== null) return
+        terminatedByCaller = true
+        terminateRequests.add(callIndex)
         try {
           child.kill('SIGTERM')
         } catch {
@@ -389,6 +467,10 @@ export function createRealSubprocess(options = {}) {
 
       /** @type {{ child: import('node:child_process').ChildProcess, done: Promise<unknown>, forceKill: () => void }} */
       let entry
+      /** @type {(error: Error) => void} */
+      let onError
+      /** @type {(exitCode: number | null, termSignal: string | null) => void} */
+      let onClose
 
       const cleanupListeners = () => {
         settled = true
@@ -396,11 +478,14 @@ export function createRealSubprocess(options = {}) {
         signal?.removeEventListener('abort', terminate)
         child.stdout?.off('data', onStdout)
         child.stderr?.off('data', onStderr)
+        if (onError) child.off('error', onError)
+        if (onClose) child.off('close', onClose)
         if (entry) active.delete(entry)
       }
 
       const done = new Promise((resolve, reject) => {
-        child.once('error', (error) => {
+        onError = (error) => {
+          if (settled) return
           cleanupListeners()
           executionRecords.push(summarizeSubprocessExecution({
             index: callIndex,
@@ -410,13 +495,19 @@ export function createRealSubprocess(options = {}) {
             exitCode: null,
             signal: null,
             spawnError: true,
+            spawnErrorCode: typeof /** @type {{ code?: unknown }} */ (error)?.code === 'string'
+              ? /** @type {{ code: string }} */ (error).code
+              : null,
+            terminated: terminatedByCaller,
             stdout: '',
+            stderr: '',
             stdoutTruncated: stdoutLossy,
             stderrTruncated: stderrLossy,
           }))
           reject(error)
-        })
-        child.once('close', (exitCode, termSignal) => {
+        }
+        onClose = (exitCode, termSignal) => {
+          if (settled) return
           cleanupListeners()
           executionRecords.push(summarizeSubprocessExecution({
             index: callIndex,
@@ -426,12 +517,16 @@ export function createRealSubprocess(options = {}) {
             exitCode,
             signal: termSignal,
             spawnError: false,
+            terminated: terminatedByCaller,
             stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+            stderr: Buffer.concat(stderrChunks).toString('utf8'),
             stdoutTruncated: stdoutLossy,
             stderrTruncated: stderrLossy,
           }))
           resolve({ exitCode, signal: termSignal })
-        })
+        }
+        child.once('error', onError)
+        child.once('close', onClose)
       })
 
       entry = { child, done, forceKill }
