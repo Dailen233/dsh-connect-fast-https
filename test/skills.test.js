@@ -482,3 +482,244 @@ test('SKREG-10 package manifest declares lib and skills payload for distribution
   assert.ok(pkg.files.includes('skills'))
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
 })
+
+test('SKREG-11 fallback register() unload isolates a single failing disposer without leaving other skills behind', async () => {
+  const { registerSkills } = await import('../lib/skills.js')
+  const runtimeSkills = new Map()
+  const disposeCalls = []
+  const warnings = []
+  const syntheticSecret = '/tmp/synthetic-secret-key-r01-single'
+  const logger = { info() {}, warn(msg) { warnings.push(String(msg)) }, error() {} }
+
+  const skillsRegistry = {
+    register(definition) {
+      runtimeSkills.set(definition.name, definition)
+      return () => {
+        disposeCalls.push(definition.name)
+        if (definition.name === 'fast-https-logs') {
+          throw new Error(`simulated dispose failure at ${syntheticSecret}`)
+        }
+        runtimeSkills.delete(definition.name)
+      }
+    },
+  }
+
+  const dispose = registerSkills(skillsRegistry, { logger })
+  assert.equal(runtimeSkills.size, 6)
+
+  // Normal unload must not abort when fast-https-logs throws; all 5 other skills must be disposed.
+  assert.doesNotThrow(() => dispose())
+  assert.equal(disposeCalls.length, 6, 'all 6 disposers must be attempted')
+  assert.deepEqual([...runtimeSkills.keys()], ['fast-https-logs'], 'only the failed skill may remain; 5 others must be removed')
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /fast-https-logs/)
+  assert.doesNotMatch(warnings[0], new RegExp(syntheticSecret))
+  assert.doesNotMatch(warnings[0], /simulated dispose failure/)
+
+  // Calling dispose() a second time must remain idempotent.
+  assert.doesNotThrow(() => dispose())
+  assert.equal(disposeCalls.length, 6, 'second dispose call must be a no-op')
+  assert.equal(warnings.length, 1)
+})
+
+test('SKREG-12 fallback register() unload handles multiple failing disposers, cleans all others, and stays idempotent', async () => {
+  const { registerSkills } = await import('../lib/skills.js')
+  const runtimeSkills = new Map()
+  const disposeCalls = []
+  const warnings = []
+  const failing = new Set(['fast-https-diagnose', 'fast-https-config', 'fast-https-overview'])
+  const syntheticToken = 'SYNTHETIC_TOKEN_R01_MULTI_999'
+  const logger = { info() {}, warn(msg) { warnings.push(String(msg)) }, error() {} }
+
+  const skillsRegistry = {
+    register(definition) {
+      runtimeSkills.set(definition.name, definition)
+      return () => {
+        disposeCalls.push(definition.name)
+        if (failing.has(definition.name)) {
+          throw new Error(`boom ${syntheticToken} ${definition.name}`)
+        }
+        runtimeSkills.delete(definition.name)
+      }
+    },
+  }
+
+  const dispose = registerSkills(skillsRegistry, { logger })
+  assert.equal(runtimeSkills.size, 6)
+
+  assert.doesNotThrow(() => dispose())
+  assert.equal(disposeCalls.length, 6)
+  assert.deepEqual(
+    [...runtimeSkills.keys()].sort(),
+    ['fast-https-config', 'fast-https-diagnose', 'fast-https-overview'],
+  )
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /3/)
+  assert.match(warnings[0], /fast-https-config/)
+  assert.match(warnings[0], /fast-https-diagnose/)
+  assert.match(warnings[0], /fast-https-overview/)
+  assert.doesNotMatch(warnings[0], new RegExp(syntheticToken))
+
+  // Second unload remains idempotent.
+  assert.doesNotThrow(() => dispose())
+  assert.equal(disposeCalls.length, 6)
+  assert.equal(warnings.length, 1)
+})
+
+test('SKREG-13 partial fallback registration failure rolls back all prior skills even when a rollback disposer throws', async () => {
+  const { registerSkills } = await import('../lib/skills.js')
+  const runtimeSkills = new Map()
+  const rollbackCalls = []
+  const warnings = []
+  const syntheticSecret = '/tmp/synthetic-rollback-secret-r01'
+  const logger = { info() {}, warn(msg) { warnings.push(String(msg)) }, error() {} }
+  let failSiteCert = true
+
+  const skillsRegistry = {
+    register(definition) {
+      if (failSiteCert && definition.name === 'fast-https-site-cert') {
+        throw new Error('simulated registration failure')
+      }
+      runtimeSkills.set(definition.name, definition)
+      return () => {
+        rollbackCalls.push(definition.name)
+        if (failSiteCert && definition.name === 'fast-https-service') {
+          throw new Error(`rollback failed at ${syntheticSecret}`)
+        }
+        runtimeSkills.delete(definition.name)
+      }
+    },
+  }
+
+  assert.throws(
+    () => registerSkills(skillsRegistry, { logger }),
+    /simulated registration failure/,
+  )
+  assert.deepEqual(rollbackCalls, ['fast-https-config', 'fast-https-service', 'fast-https-overview'])
+  assert.deepEqual([...runtimeSkills.keys()], ['fast-https-service'])
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /rollback/i)
+  assert.match(warnings[0], /fast-https-service/)
+  assert.doesNotMatch(warnings[0], new RegExp(syntheticSecret))
+
+  // Registry lock must be released after rollback so a subsequent registration can succeed.
+  failSiteCert = false
+  runtimeSkills.clear()
+  const dispose = registerSkills(skillsRegistry, { logger })
+  assert.equal(runtimeSkills.size, 6)
+  dispose()
+  assert.equal(runtimeSkills.size, 0)
+})
+
+test('SKREG-14 re-registration after cleanup failure works safely on fallback register() and registerProvider() branches', async () => {
+  const { registerSkills } = await import('../lib/skills.js')
+
+  // 1) Fallback register() branch: DSH-style registry (ignores duplicate runtime skill, returns no-op).
+  {
+    const runtimeSkills = new Map()
+    const warnings = []
+    const logger = { info() {}, warn(msg) { warnings.push(String(msg)) }, error() {} }
+    let failLogsDisposeOnce = true
+
+    const dshStyleRegistry = {
+      register(definition) {
+        if (runtimeSkills.has(definition.name)) {
+          return () => {}
+        }
+        runtimeSkills.set(definition.name, definition)
+        return () => {
+          if (failLogsDisposeOnce && definition.name === 'fast-https-logs') {
+            failLogsDisposeOnce = false
+            throw new Error('transient dispose error /tmp/secret-a')
+          }
+          runtimeSkills.delete(definition.name)
+        }
+      },
+    }
+
+    const dispose1 = registerSkills(dshStyleRegistry, { logger })
+    assert.equal(runtimeSkills.size, 6)
+    dispose1()
+    assert.deepEqual([...runtimeSkills.keys()], ['fast-https-logs'])
+
+    // Re-registration after cleanup failure must not be deadlocked.
+    const dispose2 = registerSkills(dshStyleRegistry, { logger })
+    assert.equal(runtimeSkills.size, 6)
+    dispose2()
+    // Newly registered 5 skills are cleaned; lingering fast-https-logs from first run was not owned by dispose2.
+    assert.deepEqual([...runtimeSkills.keys()], ['fast-https-logs'])
+  }
+
+  // 2) Fallback register() branch: strict registry that throws on lingering duplicate skill rolls back cleanly.
+  {
+    const runtimeSkills = new Map()
+    const warnings = []
+    const logger = { info() {}, warn(msg) { warnings.push(String(msg)) }, error() {} }
+
+    const strictRegistry = {
+      register(definition) {
+        if (runtimeSkills.has(definition.name)) {
+          throw new Error(`duplicate skill ${definition.name}`)
+        }
+        runtimeSkills.set(definition.name, definition)
+        return () => {
+          if (definition.name === 'fast-https-logs') {
+            throw new Error('stuck skill /tmp/secret-b')
+          }
+          runtimeSkills.delete(definition.name)
+        }
+      },
+    }
+
+    const dispose1 = registerSkills(strictRegistry, { logger })
+    dispose1()
+    assert.deepEqual([...runtimeSkills.keys()], ['fast-https-logs'])
+
+    // Strict re-registration throws on fast-https-logs and rolls back the 4 newly added skills before it.
+    assert.throws(() => registerSkills(strictRegistry, { logger }), /duplicate skill fast-https-logs/)
+    assert.deepEqual([...runtimeSkills.keys()], ['fast-https-logs'])
+  }
+
+  // 3) Provider branch: failing provider dispose logs sanitized warning, stays idempotent, and releases local active lock.
+  {
+    const warnings = []
+    const syntheticSecret = '/tmp/synthetic-provider-secret-r01'
+    const logger = { info() {}, warn(msg) { warnings.push(String(msg)) }, error() {} }
+    let providerDisposeCalls = 0
+    let registeredCount = 0
+
+    const providerRegistry = {
+      registerProvider(factory) {
+        const controller = new AbortController()
+        factory({ signal: controller.signal, invalidate() {} })
+        registeredCount += 1
+        return () => {
+          providerDisposeCalls += 1
+          if (providerDisposeCalls === 1) {
+            throw new Error(`provider dispose crashed at ${syntheticSecret}`)
+          }
+          controller.abort()
+        }
+      },
+    }
+
+    const dispose1 = registerSkills(providerRegistry, { logger })
+    assert.equal(registeredCount, 1)
+    assert.doesNotThrow(() => dispose1())
+    assert.equal(providerDisposeCalls, 1)
+    assert.equal(warnings.length, 1)
+    assert.match(warnings[0], /dsh-connect-fast-https/)
+    assert.doesNotMatch(warnings[0], new RegExp(syntheticSecret))
+    assert.doesNotMatch(warnings[0], /provider dispose crashed/)
+
+    // Second dispose stays idempotent.
+    assert.doesNotThrow(() => dispose1())
+    assert.equal(providerDisposeCalls, 1)
+
+    // Local active lock was released so re-registration can proceed cleanly.
+    const dispose2 = registerSkills(providerRegistry, { logger })
+    assert.equal(registeredCount, 2)
+    assert.doesNotThrow(() => dispose2())
+    assert.equal(providerDisposeCalls, 2)
+  }
+})
