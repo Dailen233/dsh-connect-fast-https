@@ -1,3 +1,8 @@
+---
+name: fast-https-site-cert
+description: Fast-Https 指定服务器站点与证书只读查询指引。用户询问站点启用状态、证书到期时间、域名匹配或证书可读性冲突时加载；不读取私钥，不续期或修改证书。
+---
+
 # fast-https 站点与证书
 
 ## 功能描述

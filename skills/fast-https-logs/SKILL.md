@@ -1,3 +1,8 @@
+---
+name: fast-https-logs
+description: Fast-Https 日志查询能力边界说明。用户要求查看访问日志、错误日志或统计日志记录时加载；当前插件未注册日志查询工具，直接说明限制并停止，不通过终端或通用 SSH 补查。
+---
+
 # fast-https 日志
 
 ## 功能描述

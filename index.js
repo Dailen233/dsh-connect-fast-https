@@ -1,14 +1,17 @@
 /**
  * Host half of the dsh-connect-fast-https bundle.
  *
- * The plugin owns a `ServerRegistry` built from its Config and registers the
- * `fast_https_*` tools on `ctx.tools`. Only subprocess is needed for CLI access.
+ * The plugin owns a `ServerRegistry` built from its Config, registers the
+ * `fast_https_*` tools on `ctx.tools`, and optionally registers the six bundled
+ * Fast-Https skills when the host provides `ctx.skills`. Only subprocess is
+ * needed for CLI access.
  *
  * @module dsh-connect-fast-https
  */
 
 import { Config } from './lib/config.js'
 import { ServerRegistry } from './lib/service.js'
+import { attachSkills } from './lib/skills.js'
 import { registerTools } from './lib/tools.js'
 
 export { Config }
@@ -17,7 +20,8 @@ export { Config }
 export const name = 'dsh-connect-fast-https'
 
 /**
- * The tool registry is required. Targets use the host subprocess service.
+ * The tool registry is required. `skills` is injected optionally via
+ * `ctx.inject(['skills'], ...)` so tools still mount if skills are disabled.
  */
 export const inject = ['tools']
 
@@ -45,4 +49,5 @@ export function apply(ctx, config) {
   }
 
   ctx.effect(() => registerTools(ctx.tools, registry), 'dsh-connect-fast-https.tools')
+  attachSkills(ctx, { logger: log })
 }

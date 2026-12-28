@@ -1,3 +1,8 @@
+---
+name: fast-https-service
+description: Fast-Https 指定服务器服务状态只读查询指引。用户询问运行状态、stopped 与查询失败区分、端口可达性或比较已选目标状态时加载；不自动重试失败请求，不执行启停重载。
+---
+
 # fast-https 服务状态
 
 ## 功能描述
