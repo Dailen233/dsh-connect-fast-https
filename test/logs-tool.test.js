@@ -1160,3 +1160,248 @@ test('R04-REG requires explicit server id on fast_https_logs even for single ser
   await assert.rejects(() => logsC.execute({ action: 'access', server: 123 }, { signal }))
   assert.equal(subC.calls.length, 0)
 })
+
+// R02B-01: Diagnostic text (warnings / error.message) URL query string + absolute path redaction
+test('R02B-01 strips relative, absolute, and multi-param URL queries and abs paths in warnings and error.message', async () => {
+  const responses = [
+    {
+      exitCode: 0,
+      stdout: JSON.stringify(makeAccessEnvelope(
+        [{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/ok' }],
+        {
+          warnings: [
+            'GET /search?customer=SYNTH_WARN&page=2 HTTP/1.1',
+            'upstream https://api.demo.test/v1?secret=SYNTH_WABS&x=1 failed',
+          ],
+        },
+      )),
+    },
+    {
+      exitCode: 3,
+      stdout: JSON.stringify(makeCliErrorEnvelope(
+        'logs.access',
+        'PERMISSION_DENIED',
+        'GET /search?customer=SYNTH_ERR&k=v HTTP/1.1; open /var/log/fast-https/access.log: permission denied',
+      )),
+    },
+  ]
+  const subprocess = createMockSubprocess((_entry, idx) => responses[idx])
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const signal = new AbortController().signal
+
+  const ok = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const okTxt = tool.output.render({ action: 'access', server: 'local-lab' }, ok)[0].text
+  const okAll = JSON.stringify(ok) + '\n' + okTxt
+  assert.equal(ok.success, true)
+  for (const forbidden of ['SYNTH_WARN', 'SYNTH_WABS', 'page=2', 'x=1']) {
+    assert.equal(okAll.includes(forbidden), false, 'warning query value leaked')
+  }
+
+  const err = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const errTxt = tool.output.render({ action: 'access', server: 'local-lab' }, err)[0].text
+  const errAll = JSON.stringify(err) + '\n' + errTxt
+  assert.equal(err.success, false)
+  assert.equal(err.error.code, 'PERMISSION_DENIED')
+  for (const forbidden of ['SYNTH_ERR', 'k=v', '/var/log/fast-https']) {
+    assert.equal(errAll.includes(forbidden), false, 'error diagnostic leaked query or path')
+  }
+})
+
+// R02B-02: Quoted, JSON-style, whitespace-padded, and unclosed session fields across all channels
+test('R02B-02 scrubs quoted, JSON-style, and spaced session fields across records, warnings, and error.message', async () => {
+  const tokens = [
+    'SYNTH_QUOTED',
+    'SYNTH_SINGLE',
+    'SYNTH_JSON',
+    'SYNTH_CSRF',
+    'SYNTH_JSESS',
+    'SYNTH_UNCLOSED',
+  ]
+  const responses = [
+    {
+      exitCode: 0,
+      stdout: JSON.stringify(makeAccessEnvelope(
+        [{
+          time: '2026-12-29T22:30:00.000+08:00',
+          kind: 'access',
+          status: 502,
+          path: '/api',
+          message: 'session_id="SYNTH_QUOTED" {"session_id":"SYNTH_JSON"}',
+          reason: "session_id='SYNTH_SINGLE'",
+          reject_reason: '"csrf_token" : "SYNTH_CSRF"',
+          rule: 'jsessionid = "SYNTH_JSESS"',
+        }],
+        { warnings: ['refresh_token="SYNTH_UNCLOSED'] },
+      )),
+    },
+    {
+      exitCode: 1,
+      stdout: JSON.stringify(makeCliErrorEnvelope(
+        'logs.access',
+        'INTERNAL_ERROR',
+        'bad header {"session_id":"SYNTH_JSON"} session_id="SYNTH_QUOTED"',
+      )),
+    },
+  ]
+  const subprocess = createMockSubprocess((_entry, idx) => responses[idx])
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const signal = new AbortController().signal
+
+  const ok = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const okTxt = tool.output.render({ action: 'access', server: 'local-lab' }, ok)[0].text
+  const okAll = JSON.stringify(ok) + '\n' + okTxt
+  assert.equal(ok.success, true)
+  for (const token of tokens) {
+    assert.equal(okAll.includes(token), false, 'quoted/JSON session field leaked in success result')
+  }
+
+  const err = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const errTxt = tool.output.render({ action: 'access', server: 'local-lab' }, err)[0].text
+  const errAll = JSON.stringify(err) + '\n' + errTxt
+  assert.equal(err.success, false)
+  for (const token of ['SYNTH_JSON', 'SYNTH_QUOTED']) {
+    assert.equal(errAll.includes(token), false, 'quoted/JSON session field leaked in error result')
+  }
+})
+
+// R02B-03: Complete IPv6 / IPv4 redaction via node:net without corrupting timestamps, versions, or domains
+test('R02B-03 redacts full numeric IPv6, compressed IPv6, bracketed IPv6, IPv4-mapped IPv6, and IPv4 completely', async () => {
+  const records = [
+    { time: '2026-12-29T22:33:56.640+08:00', kind: 'access', status: 502, path: '/a', host: '2001:1234:5678:1234:1234:1234:1234:1234' },
+    { time: '2026-12-29T22:33:57.000+08:00', kind: 'access', status: 502, path: '/b', host: '2001:db8:abcd::1234:5678' },
+    { time: '2026-12-29T22:33:58.000+08:00', kind: 'access', status: 502, path: '/c', host: '[2001:db8::1]:443' },
+    { time: '2026-12-29T22:33:59.000+08:00', kind: 'access', status: 502, path: '/d', host: '::ffff:203.0.113.1' },
+    {
+      time: '2026-12-29T22:33:56.640+08:00',
+      kind: 'access',
+      status: 502,
+      path: '/e',
+      host: 'api.demo.test',
+      message: 'client=2001:db8:abcd::1234:5678 mapped=::ffff:203.0.113.9 full=2001:1234:5678:1234:1234:1234:1234:1234 bracket=[2001:db8::7]:8443 ipv4=198.51.100.42:8080 ver=V1.7.1 status=502 at 22:33:56',
+    },
+  ]
+  const subprocess = createMockSubprocess(() => ({ stdout: JSON.stringify(makeAccessEnvelope(records)) }))
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const res = await tool.execute({ action: 'access', server: 'local-lab' }, { signal: new AbortController().signal })
+  const txt = tool.output.render({ action: 'access', server: 'local-lab' }, res)[0].text
+  const all = JSON.stringify(res) + '\n' + txt
+
+  assert.equal(res.success, true)
+  for (let i = 0; i < 4; i++) {
+    assert.equal(res.data.records[i].host, '[redacted-ip]')
+  }
+  assert.equal(res.data.records[4].host, 'api.demo.test')
+  for (const leaked of [
+    '2001:1234:5678',
+    '2001:db8:abcd',
+    ':1234:5678',
+    '2001:db8::1',
+    '2001:db8::7',
+    '203.0.113.1',
+    '203.0.113.9',
+    '198.51.100.42',
+  ]) {
+    assert.equal(all.includes(leaked), false, 'IPv6/IPv4 segment leaked')
+  }
+  assert.match(res.data.records[4].message, /ver=V1\.7\.1/)
+  assert.match(res.data.records[4].message, /status=502/)
+  assert.match(res.data.records[4].message, /at 22:33:56/)
+  assert.equal(res.data.records[4].time, '2026-12-29T22:33:56.640+08:00')
+})
+
+// R02B-04: Invalid cli_version must not echo in warning or pollute shared versions cache
+test('R02B-04 validates cli_version before caching or warning generation and preserves valid versions', async () => {
+  const longBadVer = 'SYNTH_LONG_' + 'X'.repeat(40000)
+  const seq = [
+    { exitCode: 0, stdout: JSON.stringify({ ...makeAccessEnvelope([{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/ok' }]), cli_version: 'V1.7.1' }) },
+    { exitCode: 0, stdout: JSON.stringify({ ...makeAccessEnvelope([{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/ok2' }]), cli_version: longBadVer }) },
+    { exitCode: 3, stdout: JSON.stringify({ ...makeCliErrorEnvelope('logs.access', 'PERMISSION_DENIED', 'denied'), cli_version: longBadVer }) },
+    { exitCode: 0, stdout: JSON.stringify({ ...makeAccessEnvelope([{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/ok3' }]), cli_version: 'V1.7.1+eperm-exp' }) },
+  ]
+  const subprocess = createMockSubprocess((_entry, idx) => seq[idx])
+  const signal = new AbortController().signal
+
+  // Fresh registry to inspect versions map directly
+  const registry = new ServerRegistry({
+    config: Config({ defaultServer: '', minCliVersion: '1.7.1', servers: LOCAL_ONLY }),
+    subprocess: () => subprocess,
+  })
+  const first = await registry.logsAccess('local-lab', {}, signal)
+  assert.equal(first.success, true)
+  assert.equal(registry.versions.get('local-lab'), 'V1.7.1')
+
+  const badOk = await registry.logsAccess('local-lab', {}, signal)
+  assert.equal(badOk.success, true)
+  assert.equal(JSON.stringify(badOk).includes('SYNTH_LONG_'), false)
+  assert.equal(registry.versions.get('local-lab'), 'V1.7.1')
+
+  const badErr = await registry.logsAccess('local-lab', {}, signal)
+  assert.equal(badErr.success, false)
+  assert.equal(JSON.stringify(badErr).includes('SYNTH_LONG_'), false)
+  assert.equal(registry.versions.get('local-lab'), 'V1.7.1')
+
+  const expOk = await registry.logsAccess('local-lab', {}, signal)
+  assert.equal(expOk.success, true)
+  assert.equal(expOk.data.cli_version, 'V1.7.1+eperm-exp')
+  assert.equal(registry.versions.get('local-lab'), 'V1.7.1+eperm-exp')
+
+  // Fresh uncached target must stay uncached after bad version
+  const uncachedSub = createMockSubprocess(() => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ ...makeAccessEnvelope([{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/u' }]), cli_version: longBadVer }),
+  }))
+  const uncachedReg = new ServerRegistry({
+    config: Config({ defaultServer: '', minCliVersion: '1.7.1', servers: LOCAL_ONLY }),
+    subprocess: () => uncachedSub,
+  })
+  const resUncached = await uncachedReg.logsAccess('local-lab', {}, signal)
+  assert.equal(resUncached.success, true)
+  assert.equal(resUncached.data.cli_version, 'unknown')
+  assert.equal(JSON.stringify(resUncached).includes('SYNTH_LONG_'), false)
+  assert.equal(uncachedReg.versions.has('local-lab'), false)
+
+  // Also exercise real mounted tool output.render byte limit
+  const badToolSub = createMockSubprocess(() => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ ...makeAccessEnvelope([{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/t' }]), cli_version: longBadVer }),
+  }))
+  const ctx = mountWithServers(LOCAL_ONLY, badToolSub, { minCliVersion: '1.7.1' })
+  const tool = ctx.registered.get('fast_https_logs')
+  const toolRes = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const toolTxt = tool.output.render({ action: 'access', server: 'local-lab' }, toolRes)[0].text
+  assert.equal(toolRes.success, true)
+  assert.equal((JSON.stringify(toolRes) + '\n' + toolTxt).includes('SYNTH_LONG_'), false)
+  assert.ok(Buffer.byteLength(toolTxt, 'utf8') <= 32768)
+})
+
+// R02B-05: Strict error envelope command check (reject explicit null, empty string, wrong type, wrong command)
+test('R02B-05 rejects explicit null/empty/non-string/mismatched command in log error envelopes while preserving omitted command', async () => {
+  const responses = [
+    { exitCode: 3, stdout: JSON.stringify({ ok: false, command: null, error: { code: 'PERMISSION_DENIED', message: 'denied' } }) },
+    { exitCode: 3, stdout: JSON.stringify({ ok: false, command: '', error: { code: 'PERMISSION_DENIED', message: 'denied' } }) },
+    { exitCode: 3, stdout: JSON.stringify({ ok: false, command: 123, error: { code: 'PERMISSION_DENIED', message: 'denied' } }) },
+    { exitCode: 3, stdout: JSON.stringify({ ok: false, command: 'logs.error', error: { code: 'PERMISSION_DENIED', message: 'denied' } }) },
+    { exitCode: 2, stdout: JSON.stringify({ ok: false, error: { code: 'USAGE_ERROR', message: 'bad flag' } }) },
+    { exitCode: 3, stdout: JSON.stringify({ ok: false, command: 'logs.access', error: { code: 'PERMISSION_DENIED', message: 'denied' } }) },
+  ]
+  const subprocess = createMockSubprocess((_entry, idx) => responses[idx])
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const signal = new AbortController().signal
+
+  for (let i = 0; i < 4; i++) {
+    const res = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+    assert.equal(res.success, false)
+    assert.equal(res.error.code, 'INVALID_ARGUMENT', `case ${i} must fail closed`)
+  }
+  const omitted = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(omitted.success, false)
+  assert.equal(omitted.error.code, 'USAGE_ERROR')
+
+  const matched = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(matched.success, false)
+  assert.equal(matched.error.code, 'PERMISSION_DENIED')
+})
