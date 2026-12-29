@@ -152,6 +152,7 @@ export function evaluateLog06({ r06a, r06b, r06c, r06Tz }) {
   if (r06b?.exitCode !== 0 || r06b?.json?.ok !== true || r06b?.json?.command !== 'logs.query') {
     reasons.push(`query_envelope_invalid(exit=${r06b?.exitCode},ok=${r06b?.json?.ok},cmd=${r06b?.json?.command})`)
   } else if (
+    !Array.isArray(recsB) ||
     recsB.length !== 1 ||
     firstB?.path !== '/api/items' ||
     firstB?.method !== 'GET' ||

@@ -479,6 +479,10 @@ test('LOGFX-09 R02 evaluateLog06 fails on wrong since/query hits or invalid-dura
   badQueryEmpty.r06b.json.data.records = []
   assert.equal(evaluateLog06(badQueryEmpty).status, 'FAIL')
 
+  const missingQueryRecords = makeLog06Baseline()
+  delete missingQueryRecords.r06b.json.data.records
+  assert.equal(evaluateLog06(missingQueryRecords).status, 'FAIL')
+
   // query returns wrong status field
   const badQueryField = makeLog06Baseline()
   badQueryField.r06b.json.data.records[0].status = 200
