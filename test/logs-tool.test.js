@@ -242,6 +242,10 @@ test('D4 enforces exact server id, SERVER_REQUIRED, indistinguishable unknown/de
 
   await assert.rejects(
     () => tool.execute({ action: 'access' }, { signal }),
+    (err) => err instanceof Error && (/invalid arguments/i.test(err.message) || (err instanceof ToolTargetError && err.code === 'SERVER_REQUIRED')),
+  )
+  await assert.rejects(
+    () => tool.execute({ action: 'access', server: '' }, { signal }),
     (err) => err instanceof ToolTargetError && err.code === 'SERVER_REQUIRED',
   )
   let unknownMsg = ''
@@ -879,4 +883,280 @@ test('D22 existing 6 tools continue to operate normally alongside fast_https_log
   assert.equal((await registry.runtimeStatus('local-lab', signal)).success, true)
   assert.equal((await registry.logsAccess('local-lab', { limit: 5 }, signal)).success, true)
   assert.equal(subprocess.calls.length, 7)
+})
+
+// R01-REG: Privacy protection for relative URLs, session_id, host IPs, and typed fields
+test('R01-REG scrubs relative URL queries, session_id, host IPs, and rejects untrusted free text in typed fields', async () => {
+  const dirtyRecords = [
+    {
+      time: '2026-12-29T22:33:56.640+08:00',
+      kind: 'access',
+      level: 'error session_id=SYNTH_LVL',
+      method: 'GET /secret?token=SYNTH_M_TOK',
+      host: '203.0.113.88',
+      status: 502,
+      path: '/api/ok',
+      message: 'GET /api/login?session_id=SYNTH_REL_SESS_123&next=/home HTTP/1.1; session_id=SYNTH_FREE_SESS_456',
+      reason: 'redirect /cb?session_id=SYNTH_RSN_SESS',
+      rule: 'match /admin?token=SYNTH_RULE_TOK',
+    },
+    {
+      time: '2026-12-29T22:34:00.000+08:00',
+      kind: 'access',
+      level: 'info',
+      method: 'GET',
+      host: '203.0.113.88:8443',
+      status: 200,
+      path: '/ok2',
+    },
+    {
+      time: 'not-a-valid-timestamp session_id=SYNTH_TIME_SESS',
+      kind: 'access',
+      level: 'info',
+      method: 'GET',
+      host: '[2001:db8::9]:443',
+      status: 200,
+      path: '/ok3',
+    },
+    {
+      time: '2026-12-29T22:35:00.000+08:00',
+      kind: 'access',
+      level: 'warn',
+      method: 'GET',
+      host: 'api.demo.test',
+      status: 503,
+      path: '/keep-domain',
+    },
+  ]
+  const subprocess = createMockSubprocess(() => ({
+    stdout: JSON.stringify(makeAccessEnvelope(dirtyRecords, {
+      warnings: ['upstream hint /req?session_id=SYNTH_WARN_SESS from 203.0.113.88'],
+    })),
+  }))
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const res = await tool.execute({ action: 'access', server: 'local-lab' }, { signal: new AbortController().signal })
+  const rendered = tool.output.render({ action: 'access', server: 'local-lab' }, res)[0].text
+  const both = JSON.stringify(res) + '\n' + rendered
+
+  assert.equal(res.success, true)
+  for (const leak of [
+    'SYNTH_REL_SESS_123',
+    'SYNTH_FREE_SESS_456',
+    'SYNTH_RSN_SESS',
+    'SYNTH_RULE_TOK',
+    'SYNTH_WARN_SESS',
+    'SYNTH_M_TOK',
+    'SYNTH_LVL',
+    'SYNTH_TIME_SESS',
+    '203.0.113.88',
+    '2001:db8::9',
+  ]) {
+    assert.equal(both.includes(leak), false, `privacy leak detected: ${leak}`)
+  }
+  assert.match(res.data.records[0].message, /\/api\/login\?\[query_redacted\]/)
+  assert.equal(res.data.records[0].host, '[redacted-ip]')
+  assert.equal(res.data.records[1].host, '[redacted-ip]')
+  assert.equal(res.data.records[2].host, '[redacted-ip]')
+  assert.equal(res.data.records[3].host, 'api.demo.test')
+  assert.equal(res.data.records[0].method, undefined)
+  assert.equal(res.data.records[0].level, undefined)
+  assert.equal(res.data.records[2].time, undefined)
+})
+
+// R02-REG: Hard 32 KiB UTF-8 limit across oversized metadata, error codes, warnings, and fallback
+test('R02-REG guarantees final rendered text <= 32768 UTF-8 bytes even with huge time_range, error.code, warnings, and raw render input', async () => {
+  const hugeTime = `SYNTH_HUGE_TR_MARKER_${'T'.repeat(40000)}`
+  const hugeErrCode = `SYNTH_HUGE_ERRCODE_${'E'.repeat(40000)}`
+  const hugeWarnings = Array.from({ length: 40 }, (_, i) => `警告${i}_` + '长'.repeat(600))
+  const responses = [
+    {
+      stdout: JSON.stringify(makeAccessEnvelope(
+        [{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/ok' }],
+        { time_range: { earliest_scanned: hugeTime } },
+      )),
+    },
+    {
+      exitCode: 3,
+      stdout: JSON.stringify(makeCliErrorEnvelope('logs.access', hugeErrCode, 'failed')),
+    },
+    {
+      stdout: JSON.stringify(makeAccessEnvelope(
+        [{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/warn' }],
+        { warnings: hugeWarnings },
+      )),
+    },
+    {
+      stdout: JSON.stringify({
+        ...makeAccessEnvelope([{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/ver' }]),
+        cli_version: `V_${'9'.repeat(40000)}`,
+      }),
+    },
+  ]
+  const subprocess = createMockSubprocess((_entry, idx) => responses[idx])
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const signal = new AbortController().signal
+
+  const rTime = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const tTime = tool.output.render({ action: 'access', server: 'local-lab' }, rTime)[0].text
+  assert.ok(Buffer.byteLength(tTime, 'utf8') <= 32768, `time_range bytes=${Buffer.byteLength(tTime, 'utf8')}`)
+  assert.equal(hasLoneSurrogate(tTime), false)
+  assert.equal((JSON.stringify(rTime) + tTime).includes('SYNTH_HUGE_TR_MARKER'), false)
+
+  const rErr = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const tErr = tool.output.render({ action: 'access', server: 'local-lab' }, rErr)[0].text
+  assert.equal(rErr.success, false)
+  assert.ok(Buffer.byteLength(tErr, 'utf8') <= 32768, `huge error.code bytes=${Buffer.byteLength(tErr, 'utf8')}`)
+  assert.equal(hasLoneSurrogate(tErr), false)
+  assert.equal((JSON.stringify(rErr) + tErr).includes('SYNTH_HUGE_ERRCODE'), false)
+
+  const rWarn = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const tWarn = tool.output.render({ action: 'access', server: 'local-lab' }, rWarn)[0].text
+  assert.ok(Buffer.byteLength(tWarn, 'utf8') <= 32768, `warnings bytes=${Buffer.byteLength(tWarn, 'utf8')}`)
+  assert.equal(hasLoneSurrogate(tWarn), false)
+
+  const rVer = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  const tVer = tool.output.render({ action: 'access', server: 'local-lab' }, rVer)[0].text
+  assert.ok(Buffer.byteLength(tVer, 'utf8') <= 32768, `cli_version bytes=${Buffer.byteLength(tVer, 'utf8')}`)
+  assert.equal(rVer.data.cli_version.length < 100, true)
+
+  // Direct render call with malformed oversized metadata must still degrade safely <= 32 KiB
+  const directTxt = tool.output.render(
+    { action: 'access', server: 'local-lab' },
+    {
+      success: true,
+      server_id: 'local-lab',
+      untrusted: true,
+      data: {
+        server: 'local-lab',
+        action: 'access',
+        records: [],
+        returned_count: 0,
+        source_state: 'unknown',
+        time_range: { earliest_scanned: hugeTime },
+        warnings: [],
+      },
+    },
+  )[0].text
+  assert.ok(Buffer.byteLength(directTxt, 'utf8') <= 32768, `direct render bytes=${Buffer.byteLength(directTxt, 'utf8')}`)
+  assert.equal(directTxt.includes('SYNTH_HUGE_TR_MARKER'), false)
+  assert.equal(hasLoneSurrogate(directTxt), false)
+})
+
+// R03-REG: Minimal valid record structure, scanned_bytes consistency, error command mismatch, error code whitelist
+test('R03-REG rejects empty/unusable records, scanned_bytes contradictions, mismatched error command, and unknown error codes', async () => {
+  const responses = [
+    // records=[{}]
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope([{}])) },
+    // records with only undeclared keys
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope([{ foo: 'bar' }])) },
+    // non-empty records with scanned_bytes=0 contradiction
+    {
+      exitCode: 0,
+      stdout: JSON.stringify(makeAccessEnvelope(
+        [{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200, path: '/ok' }],
+        { source: { file: 'access.log', scanned_bytes: 0 } },
+      )),
+    },
+    // non-integer scanned_bytes
+    {
+      exitCode: 0,
+      stdout: JSON.stringify(makeAccessEnvelope([], { source: { file: 'access.log', scanned_bytes: 12.5 } })),
+    },
+    // mismatched error envelope command (logs.error for logs access)
+    { exitCode: 3, stdout: JSON.stringify(makeCliErrorEnvelope('logs.error', 'PERMISSION_DENIED', 'denied')) },
+    // error envelope without command field must preserve official error code
+    { exitCode: 2, stdout: JSON.stringify({ ok: false, error: { code: 'USAGE_ERROR', message: 'bad flag' } }) },
+    // unknown/leaky external error code must be normalized
+    { exitCode: 1, stdout: JSON.stringify(makeCliErrorEnvelope('logs.access', 'CUSTOM_LEAK_TOKEN_XYZ', 'failed')) },
+    // valid minimal official record (missing host) must continue to pass
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope([{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', status: 200 }])) },
+  ]
+  const subprocess = createMockSubprocess((_entry, idx) => responses[idx])
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const signal = new AbortController().signal
+
+  const emptyObj = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(emptyObj.success, false)
+  assert.equal(emptyObj.error.code, 'INVALID_ARGUMENT')
+
+  const unknownOnly = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(unknownOnly.success, false)
+  assert.equal(unknownOnly.error.code, 'INVALID_ARGUMENT')
+
+  const contradiction = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(contradiction.success, false)
+  assert.equal(contradiction.error.code, 'INVALID_ARGUMENT')
+
+  const floatBytes = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(floatBytes.success, false)
+  assert.equal(floatBytes.error.code, 'INVALID_ARGUMENT')
+
+  const wrongErrCmd = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(wrongErrCmd.success, false)
+  assert.equal(wrongErrCmd.error.code, 'INVALID_ARGUMENT')
+
+  const noCmdErr = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(noCmdErr.success, false)
+  assert.equal(noCmdErr.error.code, 'USAGE_ERROR')
+
+  const badErrCode = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(badErrCode.success, false)
+  assert.equal(badErrCode.error.code, 'INVALID_ARGUMENT')
+  assert.equal(JSON.stringify(badErrCode).includes('CUSTOM_LEAK_TOKEN_XYZ'), false)
+
+  const minimalOk = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(minimalOk.success, true)
+  assert.equal(minimalOk.data.source_state, 'scanned')
+})
+
+// R04-REG: Mandatory explicit server ID regardless of single-server or defaultServer
+test('R04-REG requires explicit server id on fast_https_logs even for single server with defaultServer while keeping other tools compatible', async () => {
+  const signal = new AbortController().signal
+
+  // A: single server WITH defaultServer=local-lab
+  const subA = createMockSubprocess(() => ({
+    stdout: JSON.stringify({ ok: true, command: 'service.status', data: { status: 'running', ports: [] } }),
+  }))
+  const ctxA = mountWithServers(LOCAL_ONLY, subA, { defaultServer: 'local-lab' })
+  const logsA = ctxA.registered.get('fast_https_logs')
+  assert.equal(logsA.parameters.properties.server.required === true || (logsA.parameters.required ?? []).includes('server'), true)
+  await assert.rejects(() => logsA.execute({ action: 'access' }, { signal }))
+  await assert.rejects(() => logsA.execute({ action: 'access', server: '' }, { signal }), (err) => err instanceof ToolTargetError && err.code === 'SERVER_REQUIRED')
+  await assert.rejects(() => logsA.execute({ action: 'access', server: '   ' }, { signal }), (err) => err instanceof ToolTargetError && err.code === 'SERVER_REQUIRED')
+  const regA = new ServerRegistry({
+    config: Config({ defaultServer: 'local-lab', servers: LOCAL_ONLY }),
+    subprocess: () => subA,
+  })
+  await assert.rejects(() => regA.queryLogs({ action: 'access' }, signal), /explicit server id is required/)
+  await assert.rejects(() => regA.logsAccess(undefined, {}, signal), /explicit server id is required/)
+  await assert.rejects(() => regA.logsError(undefined, {}, signal), /explicit server id is required/)
+  assert.equal(subA.calls.length, 0)
+
+  // Compatibility check: existing tool still respects defaultServer on single server
+  const svcA = ctxA.registered.get('fast_https_service')
+  const svcRes = await svcA.execute({ action: 'status' }, { signal })
+  assert.equal(svcRes.success, true)
+  assert.equal(subA.calls.length, 1)
+
+  // B: single server WITHOUT defaultServer
+  const subB = createMockSubprocess(() => ({ stdout: '' }))
+  const ctxB = mountWithServers(LOCAL_ONLY, subB, { defaultServer: '' })
+  const logsB = ctxB.registered.get('fast_https_logs')
+  await assert.rejects(() => logsB.execute({ action: 'access' }, { signal }))
+  await assert.rejects(() => logsB.execute({ action: 'error', server: '' }, { signal }), (err) => err instanceof ToolTargetError && err.code === 'SERVER_REQUIRED')
+  assert.equal(subB.calls.length, 0)
+
+  // C: dual servers (omitted, blank, invalid type, wildcard)
+  const subC = createMockSubprocess(() => ({ stdout: '' }))
+  const ctxC = mountWithServers(DUAL_SERVERS, subC, { defaultServer: 'local-lab' })
+  const logsC = ctxC.registered.get('fast_https_logs')
+  await assert.rejects(() => logsC.execute({ action: 'access' }, { signal }))
+  await assert.rejects(() => logsC.execute({ action: 'access', server: '' }, { signal }), (err) => err instanceof ToolTargetError && err.code === 'SERVER_REQUIRED')
+  await assert.rejects(() => logsC.execute({ action: 'access', server: '*' }, { signal }), (err) => err instanceof ToolTargetError && err.code === 'INVALID_SERVER')
+  await assert.rejects(() => logsC.execute({ action: 'access', server: 'all' }, { signal }), (err) => err instanceof ToolTargetError && err.code === 'INVALID_SERVER')
+  await assert.rejects(() => logsC.execute({ action: 'access', server: 123 }, { signal }))
+  assert.equal(subC.calls.length, 0)
 })
