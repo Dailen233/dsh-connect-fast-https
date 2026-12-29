@@ -1211,7 +1211,7 @@ test('R02B-01 strips relative, absolute, and multi-param URL queries and abs pat
 // R02B-02: Quoted, JSON-style, whitespace-padded, and unclosed session fields across all channels
 test('R02B-02 scrubs quoted, JSON-style, and spaced session fields across records, warnings, and error.message', async () => {
   const tokens = [
-    'SYNTH_QUOTED',
+    'SYNTH_QUOTED', 'SYNTH_MULTI', 'SYNTH_WIN',
     'SYNTH_SINGLE',
     'SYNTH_JSON',
     'SYNTH_CSRF',
@@ -1227,7 +1227,7 @@ test('R02B-02 scrubs quoted, JSON-style, and spaced session fields across record
           kind: 'access',
           status: 502,
           path: '/api',
-          message: 'session_id="SYNTH_QUOTED" {"session_id":"SYNTH_JSON"}',
+          message: 'session_id="SYNTH_QUOTED" {"session_id":"SYNTH_JSON"} {"session_id":\n"SYNTH_MULTI"} {"session_id":\r\n  "SYNTH_WIN"}',
           reason: "session_id='SYNTH_SINGLE'",
           reject_reason: '"csrf_token" : "SYNTH_CSRF"',
           rule: 'jsessionid = "SYNTH_JSESS"',
@@ -1240,7 +1240,7 @@ test('R02B-02 scrubs quoted, JSON-style, and spaced session fields across record
       stdout: JSON.stringify(makeCliErrorEnvelope(
         'logs.access',
         'INTERNAL_ERROR',
-        'bad header {"session_id":"SYNTH_JSON"} session_id="SYNTH_QUOTED"',
+        'bad header {"session_id":"SYNTH_JSON"} {"session_id":\n"SYNTH_MULTI"} {"session_id":\r\n  "SYNTH_WIN"} session_id="SYNTH_QUOTED"',
       )),
     },
   ]
@@ -1279,7 +1279,7 @@ test('R02B-03 redacts full numeric IPv6, compressed IPv6, bracketed IPv6, IPv4-m
       status: 502,
       path: '/e',
       host: 'api.demo.test',
-      message: 'client=2001:db8:abcd::1234:5678 mapped=::ffff:203.0.113.9 full=2001:1234:5678:1234:1234:1234:1234:1234 bracket=[2001:db8::7]:8443 ipv4=198.51.100.42:8080 ver=V1.7.1 status=502 at 22:33:56',
+      message: 'client:203.0.113.4 client:2001:db8::1 client=2001:db8:abcd::1234:5678 mapped=::ffff:203.0.113.9 full=2001:1234:5678:1234:1234:1234:1234:1234 bracket=[2001:db8::7]:8443 ipv4=198.51.100.42:8080 ver=V1.7.1 status=502 at 22:33:56',
     },
   ]
   const subprocess = createMockSubprocess(() => ({ stdout: JSON.stringify(makeAccessEnvelope(records)) }))
@@ -1302,6 +1302,7 @@ test('R02B-03 redacts full numeric IPv6, compressed IPv6, bracketed IPv6, IPv4-m
     '2001:db8::7',
     '203.0.113.1',
     '203.0.113.9',
+    '203.0.113.4',
     '198.51.100.42',
   ]) {
     assert.equal(all.includes(leaked), false, 'IPv6/IPv4 segment leaked')
