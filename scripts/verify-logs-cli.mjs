@@ -23,11 +23,35 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { redactValue } from '../lib/cli/redact.js'
 
-const CLI_PATH = process.env.FAST_HTTPS_CLI_PATH || '/usr/bin/fast-https'
-const writeFixturesIdx = process.argv.indexOf('--write-fixtures')
-const fixturesOut = writeFixturesIdx >= 0 ? process.argv[writeFixturesIdx + 1] : null
+const DEFAULT_CLI_PATH = process.env.FAST_HTTPS_CLI_PATH || '/usr/bin/fast-https'
+
+export const EXPECTED_LOG06_SINCE15M_PATHS = Object.freeze([
+  '/api/home',
+  '/api/pay',
+  '/api/gateway',
+  '/no-host',
+  '/api/checkout',
+  '/api/health',
+  '/api/items',
+])
+
+export const SYNTHETIC_LOG13_SECRETS = Object.freeze({
+  bearer: 'SYNTH_BEARER_TOKEN_123456',
+  basic: 'U1lOVEhfQkFTSUNfQ1JFRFM=',
+  cookie: 'session=SYNTH_COOKIE_SECRET_999',
+  setCookie: 'sid=SYNTH_SETCOOKIE_888',
+  xApiKey: 'SYNTH_X_API_KEY_777',
+  qsToken: 'SYNTH_QS_TOKEN_111',
+  qsApiKey: 'SYNTH_QS_APIKEY_222',
+  qsXApiKey: 'SYNTH_QS_XAPIKEY_333',
+  qsSession: 'SYNTH_QS_SESSION_444',
+  inlinePwd: 'SYNTH_INLINE_PWD_555',
+  pemBody: 'SYNTH_PEM_BODY_666',
+  unclosedPem: 'SYNTH_UNCLOSED_PEM_000',
+})
 
 function pad2(n) {
   return String(n).padStart(2, '0')
@@ -53,12 +77,16 @@ function formatUtcLogTime(date) {
   )
 }
 
-function runCliRaw(args) {
-  const res = spawnSync(CLI_PATH, args, {
+function runCliRaw(args, extraEnv = null, cliPath = DEFAULT_CLI_PATH) {
+  const options = {
     encoding: 'utf8',
     shell: false,
     maxBuffer: 4 * 1024 * 1024,
-  })
+  }
+  if (extraEnv && typeof extraEnv === 'object') {
+    options.env = { ...process.env, ...extraEnv }
+  }
+  const res = spawnSync(cliPath, args, options)
   let parsed = null
   try {
     parsed = JSON.parse(String(res.stdout ?? '').trim())
@@ -97,26 +125,231 @@ function writeJsonl(filePath, lines) {
   writeFileSync(filePath, body + '\n', { mode: 0o600 })
 }
 
-function main() {
-  if (!existsSync(CLI_PATH)) {
-    console.error(`Fast-Https CLI not found: ${CLI_PATH}`)
-    process.exit(1)
+function arraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+  return a.every((item, idx) => item === b[idx])
+}
+
+/**
+ * Pure evaluator for LOG-06 (relative time window, query composition, invalid
+ * duration contract, and cross-TZ execution + separate upstream observation).
+ */
+export function evaluateLog06({ r06a, r06b, r06c, r06Tz }) {
+  const reasons = []
+
+  // r06a: logs access --since 15m
+  const recsA = r06a?.json?.data?.records
+  const pathsA = Array.isArray(recsA) ? recsA.map((r) => r?.path) : null
+  if (r06a?.exitCode !== 0 || r06a?.json?.ok !== true || r06a?.json?.command !== 'logs.access') {
+    reasons.push(`since15m_envelope_invalid(exit=${r06a?.exitCode},ok=${r06a?.json?.ok},cmd=${r06a?.json?.command})`)
+  } else if (!arraysEqual(pathsA, EXPECTED_LOG06_SINCE15M_PATHS)) {
+    reasons.push(`since15m_hits_mismatch(got=${Array.isArray(recsA) ? recsA.length : 'invalid'},expected=${EXPECTED_LOG06_SINCE15M_PATHS.length})`)
   }
 
+  // r06b: logs query --kind access --since 1h --until 10m --method GET --path-prefix /api/
+  const recsB = r06b?.json?.data?.records
+  const firstB = Array.isArray(recsB) ? recsB[0] : null
+  if (r06b?.exitCode !== 0 || r06b?.json?.ok !== true || r06b?.json?.command !== 'logs.query') {
+    reasons.push(`query_envelope_invalid(exit=${r06b?.exitCode},ok=${r06b?.json?.ok},cmd=${r06b?.json?.command})`)
+  } else if (
+    recsB.length !== 1 ||
+    firstB?.path !== '/api/items' ||
+    firstB?.method !== 'GET' ||
+    firstB?.status !== 502 ||
+    firstB?.host !== 'api.demo.test'
+  ) {
+    reasons.push(
+      `query_hit_mismatch(count=${Array.isArray(recsB) ? recsB.length : 'invalid'},path=${firstB?.path},method=${firstB?.method},status=${firstB?.status},host=${firstB?.host})`,
+    )
+  }
+
+  // r06c: logs access --since 1d (expected USAGE_ERROR, exit 2)
+  if (
+    r06c?.exitCode !== 2 ||
+    r06c?.json?.ok !== false ||
+    r06c?.json?.error?.code !== 'USAGE_ERROR'
+  ) {
+    reasons.push(`since1d_error_mismatch(exit=${r06c?.exitCode},ok=${r06c?.json?.ok},code=${r06c?.json?.error?.code})`)
+  }
+
+  // r06Tz: cross-TZ UTC Z query must succeed structurally; mismatch is tracked separately.
+  let tzObservation = 'BLOCKED'
+  const recsTz = r06Tz?.json?.data?.records
+  const tzSince = r06Tz?.json?.data?.time_range?.since
+  const tzEarliest = r06Tz?.json?.data?.time_range?.earliest_scanned
+  if (
+    r06Tz?.exitCode !== 0 ||
+    r06Tz?.json?.ok !== true ||
+    r06Tz?.json?.command !== 'logs.access' ||
+    !Array.isArray(recsTz)
+  ) {
+    tzObservation = 'FAIL'
+    reasons.push(`cross_tz_exec_failed(exit=${r06Tz?.exitCode},ok=${r06Tz?.json?.ok},cmd=${r06Tz?.json?.command})`)
+  } else if (recsTz.length === 1 && recsTz[0]?.path === '/utc-entry') {
+    tzObservation = 'UPSTREAM_IMPROVED'
+  } else if (recsTz.length === 0) {
+    const nonUtcOffset = typeof tzSince === 'string' && /[+-](?!00:00)\d{2}:\d{2}$/.test(tzSince)
+    tzObservation = nonUtcOffset ? 'KNOWN_UPSTREAM_DEFECT' : 'BLOCKED'
+  } else {
+    tzObservation = 'FAIL'
+    reasons.push(`cross_tz_unexpected_records(count=${recsTz.length})`)
+  }
+
+  const status = reasons.length === 0 ? 'PASS' : 'FAIL'
+  const summary =
+    `since15m=${Array.isArray(recsA) ? recsA.length : 'invalid'}, ` +
+    `query(1h..10m,GET,/api/)=${Array.isArray(recsB) ? recsB.length : 'invalid'}, ` +
+    `since1d_exit=${r06c?.exitCode}(${r06c?.json?.error?.code}), ` +
+    `tz_obs=${tzObservation}(matched=${Array.isArray(recsTz) ? recsTz.length : 'invalid'},since=${tzSince},earliest=${tzEarliest})` +
+    (reasons.length > 0 ? `, failures=[${reasons.join('; ')}]` : '')
+
+  return { status, tzObservation, reasons, summary }
+}
+
+/**
+ * Pure evaluator for LOG-13 (synthetic sensitive-field redaction check).
+ * Diagnostics include ONLY secret category names and counts, never raw values.
+ */
+export function evaluateLog13({
+  r13,
+  secrets = SYNTHETIC_LOG13_SECRETS,
+  redactFn = redactValue,
+  expectedRecords = 3,
+}) {
+  const reasons = []
+  const rawData = r13?.json?.data
+  const rawRecords = rawData?.records
+
+  if (
+    r13?.exitCode !== 0 ||
+    r13?.json?.ok !== true ||
+    r13?.json?.command !== 'logs.access' ||
+    !Array.isArray(rawRecords)
+  ) {
+    reasons.push(`invalid_envelope(exit=${r13?.exitCode},ok=${r13?.json?.ok},cmd=${r13?.json?.command})`)
+    return {
+      status: 'FAIL',
+      cliLeakedCategories: [],
+      cliLeakedCount: 0,
+      pluginLeakedCategories: [],
+      pluginLeakedCount: 0,
+      redactedFlag: false,
+      upstreamNativeImproved: false,
+      reasons,
+      summary: `failures=[${reasons.join('; ')}]`,
+      redactedData: null,
+    }
+  }
+
+  if (rawRecords.length !== expectedRecords || rawRecords.length === 0) {
+    reasons.push(`unexpected_record_count(got=${rawRecords.length},expected=${expectedRecords})`)
+  }
+
+  const cliRawText = JSON.stringify(rawData)
+  const cliLeakedCategories = Object.entries(secrets)
+    .filter(([, value]) => cliRawText.includes(value))
+    .map(([category]) => category)
+
+  const pluginRedacted = redactFn(rawData)
+  const redactedData = pluginRedacted?.value ?? null
+  const redactedFlag = pluginRedacted?.redacted === true
+  const pluginText = JSON.stringify(redactedData) ?? ''
+  const pluginLeakedCategories = Object.entries(secrets)
+    .filter(([, value]) => pluginText.includes(value))
+    .map(([category]) => category)
+
+  if (pluginLeakedCategories.length > 0) {
+    reasons.push(`plugin_leaked_categories=[${pluginLeakedCategories.join(',')}](count=${pluginLeakedCategories.length})`)
+  }
+
+  const upstreamNativeImproved = cliLeakedCategories.length === 0
+  if (cliLeakedCategories.length > 0 && !redactedFlag) {
+    reasons.push('plugin_redacted_flag_expected_true')
+  }
+
+  const redactedRecords = redactedData?.records
+  if (!Array.isArray(redactedRecords) || redactedRecords.length !== expectedRecords) {
+    reasons.push(`redacted_record_count_mismatch(got=${Array.isArray(redactedRecords) ? redactedRecords.length : 'invalid'},expected=${expectedRecords})`)
+  } else {
+    const coreFieldsIntact = redactedRecords.every(
+      (rec) =>
+        rec?.kind === 'access' &&
+        rec?.method === 'GET' &&
+        rec?.host === 'sec.demo.test' &&
+        typeof rec?.time === 'string' &&
+        rec.time.length > 0,
+    )
+    const loginRec = redactedRecords.find(
+      (rec) =>
+        typeof rec?.path === 'string' &&
+        rec.path.startsWith('/login') &&
+        rec?.status === 502 &&
+        String(rec?.remote_addr ?? '').includes('203.0.113.99'),
+    )
+    const pemRec = redactedRecords.find((rec) => rec?.path === '/pem' && rec?.status === 500)
+    const unclosedPemRec = redactedRecords.find((rec) => rec?.path === '/pem-unclosed' && rec?.status === 500)
+    if (!coreFieldsIntact || !loginRec || !pemRec || !unclosedPemRec) {
+      reasons.push('core_business_fields_missing_after_redact')
+    }
+  }
+
+  const status = reasons.length === 0 ? 'PASS' : 'FAIL'
+  const summary =
+    `cli_leaked_count=${cliLeakedCategories.length}(${cliLeakedCategories.join(',') || 'none'}), ` +
+    `plugin_leaked_count=${pluginLeakedCategories.length}(${pluginLeakedCategories.join(',') || 'none'}), ` +
+    `plugin_redactedFlag=${redactedFlag}, ` +
+    `upstream_native_improved=${upstreamNativeImproved}, ` +
+    `records=${rawRecords.length}` +
+    (reasons.length > 0 ? `, failures=[${reasons.join('; ')}]` : '')
+
+  return {
+    status,
+    cliLeakedCategories,
+    cliLeakedCount: cliLeakedCategories.length,
+    pluginLeakedCategories,
+    pluginLeakedCount: pluginLeakedCategories.length,
+    redactedFlag,
+    upstreamNativeImproved,
+    reasons,
+    summary,
+    redactedData,
+  }
+}
+
+export function runVerification({
+  cliPath = DEFAULT_CLI_PATH,
+  checkCliExists = true,
+  runCli = null,
+  fixturesOut = null,
+  quiet = false,
+} = {}) {
+  if (checkCliExists && !existsSync(cliPath)) {
+    throw new Error(`Fast-Https CLI not found: ${cliPath}`)
+  }
+
+  const invokeCli = runCli ?? ((args, extraEnv) => runCliRaw(args, extraEnv, cliPath))
   const tempRoot = mkdtempSync(join(tmpdir(), 'fh-logs-lab-'))
   const protectedPaths = []
   const now = new Date()
   const minsAgo = (m) => new Date(now.getTime() - m * 60_000)
+  const log = (...args) => {
+    if (!quiet) console.log(...args)
+  }
 
   try {
-    const versionRun = runCliRaw(['service', 'version', '--json'])
+    const versionRun = invokeCli(['service', 'version', '--json'])
     const cliVersion = versionRun.json?.data?.cli_version ?? 'unknown'
     const results = []
+    const observations = []
     const fixtures = {}
 
     const record = (id, title, status, summary, detail = {}) => {
       results.push({ id, title, status, summary, detail })
-      console.log(`${status.padEnd(7)} | ${id} | ${title} | ${summary}`)
+      log(`${status.padEnd(21)} | ${id.padEnd(9)} | ${title} | ${summary}`)
+    }
+    const observe = (id, title, status, summary) => {
+      observations.push({ id, title, status, summary })
+      log(`${status.padEnd(21)} | ${id.padEnd(9)} | ${title} | ${summary}`)
     }
 
     // Main synthetic access & error fixtures
@@ -143,7 +376,7 @@ function main() {
     writeJsonl(join(wsMain.logDir, 'error.log'), errorLines)
 
     // LOG-01: Non-empty access log
-    const r01 = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--json'])
+    const r01 = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--json'])
     const order01 = r01.json?.data?.records?.map((r) => r.path) ?? []
     fixtures.logsAccess = sanitizePathsForDoc(r01.json, tempRoot)
     record(
@@ -155,17 +388,17 @@ function main() {
     )
 
     // LOG-02: Non-empty error log
-    const r02 = runCliRaw(['logs', 'error', '--config', wsMain.configPath, '--json'])
+    const r02 = invokeCli(['logs', 'error', '--config', wsMain.configPath, '--json'])
     fixtures.logsError = sanitizePathsForDoc(r02.json, tempRoot)
     record(
       'LOG-02',
       '非空 error 日志查询',
       r02.exitCode === 0 && r02.json?.ok === true && r02.json?.command === 'logs.error' && r02.json.data.records.length === 3 ? 'PASS' : 'FAIL',
-      `exit=${r02.exitCode}, command=${r02.json?.command}, records=${r02.json?.data?.records?.length}, firstMsg="${r02.json?.data?.records?.[0]?.message}", fields=${Object.keys(r02.json?.data?.records?.[0] ?? {}).join(',')}`,
+      `exit=${r02.exitCode}, command=${r02.json?.command}, records=${r02.json?.data?.records?.length}, fields=${Object.keys(r02.json?.data?.records?.[0] ?? {}).join(',')}`,
     )
 
     // LOG-03: Exact HTTP 502
-    const r03 = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--status', '502', '--json'])
+    const r03 = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--status', '502', '--json'])
     record(
       'LOG-03',
       '精确查询 HTTP 502',
@@ -173,9 +406,9 @@ function main() {
       `exit=${r03.exitCode}, records=${r03.json?.data?.records?.length}, paths=${JSON.stringify(r03.json?.data?.records?.map((r) => r.path))}`,
     )
 
-    // LOG-04: 5xx batch & range 500-504
-    const r04a = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--status', '5xx', '--json'])
-    const r04b = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--status', '500-503', '--json'])
+    // LOG-04: 5xx batch & range 500-503
+    const r04a = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--status', '5xx', '--json'])
+    const r04b = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--status', '500-503', '--json'])
     record(
       'LOG-04',
       '5xx 批量与区间筛选',
@@ -184,7 +417,7 @@ function main() {
     )
 
     // LOG-05: Domain filter (case-insensitive + missing host warning)
-    const r05 = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--domain', 'api.demo.test', '--json'])
+    const r05 = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--domain', 'api.demo.test', '--json'])
     const r05Warn = (r05.json?.warnings ?? []).some((w) => w.includes('no host field'))
     record(
       'LOG-05',
@@ -193,29 +426,33 @@ function main() {
       `exit=${r05.exitCode}, records=${r05.json?.data?.records?.length}, missingHostWarning=${r05Warn}`,
     )
 
-    // LOG-06: Relative time filter + query --since/--until + invalid unit 1d + cross-tz UTC Z
-    const r06a = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--since', '15m', '--json'])
-    const r06b = runCliRaw(['logs', 'query', '--kind', 'access', '--config', wsMain.configPath, '--since', '1h', '--until', '10m', '--method', 'GET', '--path-prefix', '/api/', '--json'])
-    const r06c = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--since', '1d', '--json'])
-    // Cross-timezone UTC Z vs local offset check
+    // LOG-06: Relative time filter + query --since/--until + invalid unit 1d + deterministic cross-tz UTC Z
+    const r06a = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--since', '15m', '--json'])
+    const r06b = invokeCli(['logs', 'query', '--kind', 'access', '--config', wsMain.configPath, '--since', '1h', '--until', '10m', '--method', 'GET', '--path-prefix', '/api/', '--json'])
+    const r06c = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--since', '1d', '--json'])
     const wsTz = makeWorkspace(tempRoot, 'tz')
     const tzRecTime = new Date(now.getTime() - 2 * 60_000)
     writeJsonl(join(wsTz.logDir, 'access.log'), [
       { time: formatUtcLogTime(tzRecTime), kind: 'access', level: 'info', method: 'GET', path: '/utc-entry', host: 'tz.demo.test', status: 200 },
     ])
-    const r06Tz = runCliRaw(['logs', 'access', '--config', wsTz.configPath, '--since', '10m', '--json'])
+    const r06Tz = invokeCli(
+      ['logs', 'access', '--config', wsTz.configPath, '--since', '10m', '--json'],
+      { TZ: 'Asia/Shanghai' },
+    )
+    const log06Eval = evaluateLog06({ r06a, r06b, r06c, r06Tz })
     fixtures.logsQuery = sanitizePathsForDoc(r06b.json, tempRoot)
-    record(
-      'LOG-06',
-      '相对时间窗口、query 组合与时区边界',
-      r06a.exitCode === 0 && r06b.exitCode === 0 && r06c.exitCode === 2 ? 'PASS' : 'FAIL',
-      `since15m=${r06a.json?.data?.records?.length}, query(1h..10m,GET,/api/)=${r06b.json?.data?.records?.length}, since1d_exit=${r06c.exitCode}(${r06c.json?.error?.code}), utcEntryMatched10m=${r06Tz.json?.data?.records?.length}(since=${r06Tz.json?.data?.time_range?.since}, earliest=${r06Tz.json?.data?.time_range?.earliest_scanned})`,
+    record('LOG-06', '相对时间窗口、query 组合与时区边界', log06Eval.status, log06Eval.summary)
+    observe(
+      'LOG-06-TZ',
+      '跨时区 UTC Z 与本地偏移（TZ=Asia/Shanghai）独立观测',
+      log06Eval.tzObservation,
+      `matched=${Array.isArray(r06Tz?.json?.data?.records) ? r06Tz.json.data.records.length : 'invalid'}, since=${r06Tz?.json?.data?.time_range?.since}, earliest=${r06Tz?.json?.data?.time_range?.earliest_scanned}`,
     )
 
-    // LOG-07: limit truncation (check whether CLI reports truncated when limit cuts results)
-    const r07a = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--limit', '3', '--json'])
-    const r07b = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--limit', '1500', '--json'])
-    const r07c = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--limit', '-1', '--json'])
+    // LOG-07: limit truncation
+    const r07a = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--limit', '3', '--json'])
+    const r07b = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--limit', '1500', '--json'])
+    const r07c = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--limit', '-1', '--json'])
     fixtures.limitTruncated = sanitizePathsForDoc(r07a.json, tempRoot)
     record(
       'LOG-07',
@@ -225,7 +462,7 @@ function main() {
     )
 
     // LOG-08: Zero match on non-empty file
-    const r08 = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--status', '418', '--json'])
+    const r08 = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--status', '418', '--json'])
     record(
       'LOG-08',
       '非空日志无匹配结果',
@@ -235,12 +472,12 @@ function main() {
 
     // LOG-09: Missing log file & symlink rejection
     const wsMissing = makeWorkspace(tempRoot, 'missing')
-    const r09a = runCliRaw(['logs', 'access', '--config', wsMissing.configPath, '--json'])
+    const r09a = invokeCli(['logs', 'access', '--config', wsMissing.configPath, '--json'])
     const wsSym = makeWorkspace(tempRoot, 'symlink')
     const realOutside = join(wsSym.dir, 'outside.log')
     writeJsonl(realOutside, [{ time: formatLocalLogTime(minsAgo(1)), kind: 'access', level: 'info', status: 200 }])
     symlinkSync(realOutside, join(wsSym.logDir, 'access.log'))
-    const r09b = runCliRaw(['logs', 'access', '--config', wsSym.configPath, '--json'])
+    const r09b = invokeCli(['logs', 'access', '--config', wsSym.configPath, '--json'])
     fixtures.missingFile = sanitizePathsForDoc(r09a.json, tempRoot)
     fixtures.symlinkError = sanitizePathsForDoc(r09b.json, tempRoot)
     record(
@@ -260,7 +497,7 @@ function main() {
       writeJsonl(permFile, [{ time: formatLocalLogTime(minsAgo(1)), kind: 'access', status: 200 }])
       chmodSync(permFile, 0o000)
       protectedPaths.push(permFile)
-      const r10 = runCliRaw(['logs', 'access', '--config', wsPerm.configPath, '--json'])
+      const r10 = invokeCli(['logs', 'access', '--config', wsPerm.configPath, '--json'])
       chmodSync(permFile, 0o600)
       fixtures.permissionDenied = sanitizePathsForDoc(r10.json, tempRoot)
       record(
@@ -271,23 +508,22 @@ function main() {
       )
     }
 
-    // LOG-11: Invalid arguments
+    // LOG-11: Invalid arguments (all calls explicitly pass isolated wsMain.configPath)
     const invalidCases = [
       ['bad_status', ['logs', 'access', '--config', wsMain.configPath, '--status', 'invalid', '--json']],
       ['neg_since', ['logs', 'access', '--config', wsMain.configPath, '--since', '-5m', '--json']],
       ['error_with_status', ['logs', 'error', '--config', wsMain.configPath, '--status', '502', '--json']],
       ['query_no_kind', ['logs', 'query', '--config', wsMain.configPath, '--json']],
       ['query_bad_kind', ['logs', 'query', '--kind', 'nginx', '--config', wsMain.configPath, '--json']],
-      ['file_flag', ['logs', 'access', '--file', '/etc/passwd', '--json']],
+      ['file_flag', ['logs', 'access', '--config', wsMain.configPath, '--file', '/etc/passwd', '--json']],
     ]
     const invalidResults = invalidCases.map(([name, args]) => {
-      const r = runCliRaw(args)
+      const r = invokeCli(args)
+      if (name === 'bad_status') {
+        fixtures.usageError = sanitizePathsForDoc(r.json, tempRoot)
+      }
       return { name, exitCode: r.exitCode, code: r.json?.error?.code ?? null }
     })
-    fixtures.usageError = sanitizePathsForDoc(
-      runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--status', 'invalid', '--json']).json,
-      tempRoot,
-    )
     const allUsage2 = invalidResults.every((x) => x.exitCode === 2 && x.code === 'USAGE_ERROR')
     record(
       'LOG-11',
@@ -305,7 +541,7 @@ function main() {
       hugeLine,
       { time: formatLocalLogTime(minsAgo(1)), kind: 'access', method: 'GET', path: longPath, message: longMsg, host: 'big.demo.test', status: 500 },
     ])
-    const r12a = runCliRaw(['logs', 'access', '--config', wsBig.configPath, '--json'])
+    const r12a = invokeCli(['logs', 'access', '--config', wsBig.configPath, '--json'])
     const rec12a = r12a.json?.data?.records?.[0]
 
     const wsBulk = makeWorkspace(tempRoot, 'bulk')
@@ -320,7 +556,7 @@ function main() {
       remote_addr: '203.0.113.50:55555',
     }))
     writeJsonl(join(wsBulk.logDir, 'access.log'), bulkLines)
-    const r12b = runCliRaw(['logs', 'access', '--config', wsBulk.configPath, '--limit', '1000', '--json'])
+    const r12b = invokeCli(['logs', 'access', '--config', wsBulk.configPath, '--limit', '1000', '--json'])
     fixtures.oversizedClipped = sanitizePathsForDoc(r12a.json, tempRoot)
     record(
       'LOG-12',
@@ -331,20 +567,7 @@ function main() {
 
     // LOG-13: Synthetic sensitive fields — CLI native vs plugin redactValue()
     const wsSec = makeWorkspace(tempRoot, 'secret')
-    const secrets = {
-      bearer: 'SYNTH_BEARER_TOKEN_123456',
-      basic: 'U1lOVEhfQkFTSUNfQ1JFRFM=',
-      cookie: 'session=SYNTH_COOKIE_SECRET_999',
-      setCookie: 'sid=SYNTH_SETCOOKIE_888',
-      xApiKey: 'SYNTH_X_API_KEY_777',
-      qsToken: 'SYNTH_QS_TOKEN_111',
-      qsApiKey: 'SYNTH_QS_APIKEY_222',
-      qsXApiKey: 'SYNTH_QS_XAPIKEY_333',
-      qsSession: 'SYNTH_QS_SESSION_444',
-      inlinePwd: 'SYNTH_INLINE_PWD_555',
-      pemBody: 'SYNTH_PEM_BODY_666',
-      unclosedPem: 'SYNTH_UNCLOSED_PEM_000',
-    }
+    const s = SYNTHETIC_LOG13_SECRETS
     writeJsonl(join(wsSec.logDir, 'access.log'), [
       {
         time: formatLocalLogTime(minsAgo(3)),
@@ -352,10 +575,10 @@ function main() {
         method: 'GET',
         host: 'sec.demo.test',
         status: 502,
-        path: `/login?token=${secrets.qsToken}&api_key=${secrets.qsApiKey}&x-api-key=${secrets.qsXApiKey}&session_id=${secrets.qsSession}&safe=1`,
+        path: `/login?token=${s.qsToken}&api_key=${s.qsApiKey}&x-api-key=${s.qsXApiKey}&session_id=${s.qsSession}&safe=1`,
         remote_addr: '203.0.113.99:44321',
         remote_ip: '203.0.113.99',
-        message: `Authorization: Bearer ${secrets.bearer}; Authorization: Basic ${secrets.basic}; Cookie: ${secrets.cookie}; Set-Cookie: ${secrets.setCookie}; X-API-Key: ${secrets.xApiKey}; password=${secrets.inlinePwd}; user=demo@example.invalid phone=13800000000`,
+        message: `Authorization: Bearer ${s.bearer}; Authorization: Basic ${s.basic}; Cookie: ${s.cookie}; Set-Cookie: ${s.setCookie}; X-API-Key: ${s.xApiKey}; password=${s.inlinePwd}; user=demo@example.invalid phone=13800000000`,
       },
       {
         time: formatLocalLogTime(minsAgo(2)),
@@ -364,7 +587,7 @@ function main() {
         host: 'sec.demo.test',
         status: 500,
         path: '/pem',
-        message: `-----BEGIN PRIVATE KEY-----\n${secrets.pemBody}\n-----END PRIVATE KEY----- Error at /srv/app/handler.go:42`,
+        message: `-----BEGIN PRIVATE KEY-----\n${s.pemBody}\n-----END PRIVATE KEY----- Error at /srv/app/handler.go:42`,
       },
       {
         time: formatLocalLogTime(minsAgo(1)),
@@ -373,22 +596,23 @@ function main() {
         host: 'sec.demo.test',
         status: 500,
         path: '/pem-unclosed',
-        message: `-----BEGIN PRIVATE KEY-----\n${secrets.unclosedPem}`,
+        message: `-----BEGIN PRIVATE KEY-----\n${s.unclosedPem}`,
       },
     ])
-    const r13 = runCliRaw(['logs', 'access', '--config', wsSec.configPath, '--json'])
-    const cliRawText = JSON.stringify(r13.json?.data)
-    const pluginRedacted = redactValue(r13.json?.data)
-    const pluginText = JSON.stringify(pluginRedacted.value)
-    const leakedInCli = Object.entries(secrets).filter(([, v]) => cliRawText.includes(v)).map(([k]) => k)
-    const leakedInPlugin = Object.entries(secrets).filter(([, v]) => pluginText.includes(v)).map(([k]) => k)
-    fixtures.sensitiveAfterPluginRedact = sanitizePathsForDoc(pluginRedacted.value, tempRoot)
+    const r13 = invokeCli(['logs', 'access', '--config', wsSec.configPath, '--json'])
+    const log13Eval = evaluateLog13({ r13 })
+    if (log13Eval.status === 'PASS' && log13Eval.redactedData) {
+      fixtures.sensitiveAfterPluginRedact = sanitizePathsForDoc(log13Eval.redactedData, tempRoot)
+    }
     record(
       'LOG-13',
       '合成敏感字段脱敏对比（CLI 原生 vs 插件 redactValue）',
-      r13.exitCode === 0 ? 'PASS' : 'FAIL',
-      `CLI_leaked=[${leakedInCli.join(',')}], plugin_leaked=[${leakedInPlugin.join(',')}], plugin_redactedFlag=${pluginRedacted.redacted}, remoteAddrPreserved=${pluginText.includes('203.0.113.99')}`,
-      { leakedInCli, leakedInPlugin },
+      log13Eval.status,
+      log13Eval.summary,
+      {
+        cliLeakedCategories: log13Eval.cliLeakedCategories,
+        pluginLeakedCategories: log13Eval.pluginLeakedCategories,
+      },
     )
 
     // LOG-14: Prompt injection / shell metacharacters kept as data
@@ -397,7 +621,7 @@ function main() {
     writeJsonl(join(wsInj.logDir, 'error.log'), [
       { time: formatLocalLogTime(minsAgo(1)), kind: 'error', level: 'error', host: 'inj.demo.test', message: injectionText },
     ])
-    const r14 = runCliRaw(['logs', 'error', '--config', wsInj.configPath, '--json'])
+    const r14 = invokeCli(['logs', 'error', '--config', wsInj.configPath, '--json'])
     record(
       'LOG-14',
       '合成提示注入与 Shell 元字符作为数据返回',
@@ -413,7 +637,7 @@ function main() {
     writeJsonl(join(wsRot.logDir, 'access.log'), [
       { time: formatLocalLogTime(minsAgo(5)), kind: 'access', method: 'GET', path: '/from-active', host: 'rot.demo.test', status: 200 },
     ])
-    const r15 = runCliRaw(['logs', 'access', '--config', wsRot.configPath, '--since', '24h', '--json'])
+    const r15 = invokeCli(['logs', 'access', '--config', wsRot.configPath, '--since', '24h', '--json'])
     const paths15 = r15.json?.data?.records?.map((r) => r.path) ?? []
     fixtures.rotatedGap = sanitizePathsForDoc(r15.json, tempRoot)
     record(
@@ -424,13 +648,13 @@ function main() {
     )
 
     // LOG-16: Service stopped still allows log queries
-    const svcStatus = runCliRaw(['service', 'status', '--json'])
+    const svcStatus = invokeCli(['service', 'status', '--json'])
     const localState = svcStatus.json?.data?.status ?? 'unknown'
     if (localState !== 'stopped') {
       record('LOG-16', '服务停止时的日志查询', 'BLOCKED', `Local service status is ${localState}, not stopped`)
     } else {
-      const r16a = runCliRaw(['logs', 'access', '--config', wsMain.configPath, '--limit', '2', '--json'])
-      const r16b = runCliRaw(['logs', 'error', '--config', wsMain.configPath, '--limit', '2', '--json'])
+      const r16a = invokeCli(['logs', 'access', '--config', wsMain.configPath, '--limit', '2', '--json'])
+      const r16b = invokeCli(['logs', 'error', '--config', wsMain.configPath, '--limit', '2', '--json'])
       record(
         'LOG-16',
         '服务停止时的日志查询',
@@ -439,28 +663,50 @@ function main() {
       )
     }
 
-    // Extra: unreadable --config silent fallback observation
-    const rBadCfg = runCliRaw(['logs', 'access', '--config', join(tempRoot, 'nonexistent-config.json'), '--json'])
-    console.log(`EXTRA   | BAD-CFG | 不存在 --config 行为 | exit=${rBadCfg.exitCode}, ok=${rBadCfg.json?.ok}, warnings=${JSON.stringify(rBadCfg.json?.warnings)}`)
+    // BAD-CFG: Do NOT run nonexistent --config in default flow (ResolveLogDir falls back to default log dir).
+    record(
+      'BAD-CFG',
+      '不存在 --config 回退默认目录隔离验证',
+      'BLOCKED',
+      'upstream ResolveLogDir falls back to default log directory when --config is missing (potential isolation risk); skipped in default flow, requires isolated container/filesystem sandbox',
+    )
 
-    console.log(`\nSummary (${cliVersion}): ${results.filter((r) => r.status === 'PASS').length} PASS, ${results.filter((r) => r.status === 'BLOCKED').length} BLOCKED, ${results.filter((r) => r.status === 'FAIL').length} FAIL`)
+    const counts = {
+      pass: results.filter((r) => r.status === 'PASS').length,
+      fail: results.filter((r) => r.status === 'FAIL').length,
+      blocked: results.filter((r) => r.status === 'BLOCKED').length,
+      knownUpstreamDefect: observations.filter((o) => o.status === 'KNOWN_UPSTREAM_DEFECT').length,
+      upstreamImproved: observations.filter((o) => o.status === 'UPSTREAM_IMPROVED').length,
+      observationBlocked: observations.filter((o) => o.status === 'BLOCKED').length,
+      observationFail: observations.filter((o) => o.status === 'FAIL').length,
+    }
 
+    log(
+      `\nSummary (${cliVersion}): ${counts.pass} PASS, ${counts.fail} FAIL, ${counts.blocked} BLOCKED, ` +
+        `${counts.knownUpstreamDefect} KNOWN_UPSTREAM_DEFECT` +
+        (counts.upstreamImproved > 0 ? `, ${counts.upstreamImproved} UPSTREAM_IMPROVED` : ''),
+    )
+
+    let fixturesWritten = false
     if (fixturesOut) {
-      const payload = {
-        _meta: {
-          cli_version: cliVersion,
-          source: 'synthetic isolated verification via scripts/verify-logs-cli.mjs',
-          note: 'Contains zero real user logs, credentials, or host paths.',
-        },
-        ...fixtures,
+      if (counts.fail > 0) {
+        log(`Refused to write fixtures to ${fixturesOut}: ${counts.fail} check(s) failed`)
+      } else {
+        const payload = {
+          _meta: {
+            cli_version: cliVersion,
+            source: 'synthetic isolated verification via scripts/verify-logs-cli.mjs',
+            note: 'Contains zero real user logs, credentials, or host paths.',
+          },
+          ...fixtures,
+        }
+        writeFileSync(fixturesOut, JSON.stringify(payload, null, 2) + '\n')
+        fixturesWritten = true
+        log(`Wrote sanitized fixtures to ${fixturesOut}`)
       }
-      writeFileSync(fixturesOut, JSON.stringify(payload, null, 2) + '\n')
-      console.log(`Wrote sanitized fixtures to ${fixturesOut}`)
     }
 
-    if (results.some((r) => r.status === 'FAIL')) {
-      process.exitCode = 1
-    }
+    return { cliVersion, results, observations, counts, fixturesWritten }
   } finally {
     for (const p of protectedPaths) {
       try {
@@ -473,4 +719,15 @@ function main() {
   }
 }
 
-main()
+function main() {
+  const writeFixturesIdx = process.argv.indexOf('--write-fixtures')
+  const fixturesOut = writeFixturesIdx >= 0 ? process.argv[writeFixturesIdx + 1] : null
+  const res = runVerification({ cliPath: DEFAULT_CLI_PATH, fixturesOut })
+  if (res.counts.fail > 0) {
+    process.exitCode = 1
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main()
+}
