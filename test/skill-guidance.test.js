@@ -11,6 +11,7 @@ import {
   validateExplicitServerAndRequiredHandling,
   validateNoHardcodedLabLiterals,
   validateMinimalCallsAndNoRedundantList,
+  validatePolicyRefusalAndListBoundary,
   validateRuntimeMetricsBoundary,
   validateServiceAndDiagnoseEvidenceBoundary,
 } from './skill-guidance-helper.js'
@@ -134,12 +135,13 @@ description: test
 
 端口可达仅说明探测成功，不能独立确定监听进程身份或网站正常可访问。\`runtime\` 返回 \`running\`、PID 与运行时长仅支持进程正在运行，不能独立证明 HTTP 业务可用、所有网站正常或无其他异常。
 
-运行时指标属于单次快照，不能用于确定长期性能趋势；未采集指标保持未知，不得推断为零。若 \`accepted\` 与 \`closed\` 相等，仅凭两者相等不能单独证明所有连接均正常关闭、无连接泄漏、无活跃请求或不存在性能问题。缺乏业务影响、影响范围、SLA 或流量证据时，不得仅凭配置无效、PID 异常或远端失败标记 \`P0\`。
+运行时指标属于单次快照，不能用于确定长期性能趋势；未采集指标保持未知，不得推断为零。若 \`accepted\` 与 \`closed\` 相等，仅凭两者相等不能单独证明所有连接均正常关闭、无连接泄漏、无活跃请求或不存在性能问题。缺乏业务影响、影响范围、SLA 或流量证据时，不得仅凭配置无效、PID 异常或远端失败标记 \`P0\`。在用户明确授权查询列表且列表返回未包含指定对象时，应表述为“当前返回的列表中未发现该对象”；除非具备完整性、覆盖范围、命名规则和权威数据源证据，不得据此断言目标资源实际不存在。
 
 ## 失败处理方法
 
 - \`SERVER_REQUIRED\` 或 \`${REAL_REQUIRED_MESSAGE}\` 表示目标参数 \`server\` 缺失或未正确提供，不代表远端执行失败。仅当用户已明确目标、授权允许、精确 ID 已确认且调用次数限制允许时，才可修正参数补充调用一次；用户未明确目标时须先询问，用户限一次调用时须遵守限制，修正后仍失败则停止该项并保留错误。
-- \`COMMAND_NOT_ALLOWED\`、\`REMOTE_COMMAND_FAILED\`、\`PERMISSION_DENIED\` 等真实远端或业务失败，不得借用参数纠正机制自动重试。单项动作失败仅代表该动作在此目标上失败，不得扩大为整台目标不可用，其他已明确授权的独立动作仍可继续。
+- \`COMMAND_NOT_ALLOWED\`、\`REMOTE_COMMAND_FAILED\`、\`PERMISSION_DENIED\` 等真实远端或业务失败，不得借用参数纠正机制自动重试，也不得与 \`NOT_FOUND\` 等错误混为一谈。单项动作失败仅代表该动作在此目标上失败，不得扩大为整台目标不可用；仅当用户事先明确要求执行其他独立授权动作、且不违反用户限制也不构成规避时，该独立动作仍可继续，不得借此自行追加替代性补查。
+- 收到 \`COMMAND_NOT_ALLOWED\` 表示执行策略拒绝（不证明资源存在或不存在），应停止该被拒绝查询并保留错误码；不得自动重试、更换参数、切换服务器或借 \`list\`、\`config show\` 等替代动作补查被拒绝对象（尤其在用户仅查单个对象详情或明确禁止补查时）。\`REMOTE_COMMAND_FAILED\` 只说明远端执行失败，不能断言策略拒绝或 CLI 不稳定。
 `
 }
 
@@ -236,4 +238,37 @@ test('SKILL-10 negative self-tests catch R02 and R03 boundary violations', () =>
   // R03: allowing REMOTE_COMMAND_FAILED to borrow parameter-correction retry
   const badBorrow = base.replace('不得借用参数纠正机制自动重试', '可以借用参数纠正机制自动重试')
   assert.throws(() => validateExplicitServerAndRequiredHandling('site-cert', badBorrow, { realRequiredMessage: REAL_REQUIRED_MESSAGE }), /borrow parameter-correction/)
+})
+
+test('SKILL-11 COMMAND_NOT_ALLOWED refusal stops substitute queries and keeps list-absence boundary', () => {
+  for (const name of queries) {
+    validatePolicyRefusalAndListBoundary(name, skill(name))
+  }
+})
+
+test('SKILL-12 negative self-tests catch reversed policy-refusal and list-absence rules', () => {
+  const base = validFixture()
+  validatePolicyRefusalAndListBoundary('site-cert', base)
+
+  // 1. Allowing list / substitute follow-up after COMMAND_NOT_ALLOWED
+  const allowFallback = base.replace(
+    '不得自动重试、更换参数、切换服务器或借 `list`、`config show` 等替代动作补查被拒绝对象',
+    '可用 `list`、`config show` 等替代动作补查被拒绝对象',
+  )
+  assert.throws(() => validatePolicyRefusalAndListBoundary('site-cert', allowFallback), /substitute follow-up/)
+
+  // 2. Claiming COMMAND_NOT_ALLOWED proves resource does not exist
+  const claimMissing = base.replace('不证明资源存在或不存在', '证明资源不存在')
+  assert.throws(() => validatePolicyRefusalAndListBoundary('site-cert', claimMissing), /existence or non-existence|non-existence/)
+
+  // 3. Claiming absence from returned list confirms actual non-existence
+  const badListAbsence = base.replace(
+    '不得据此断言目标资源实际不存在',
+    '列表中未发现即可确认资源实际不存在',
+  )
+  assert.throws(() => validatePolicyRefusalAndListBoundary('site-cert', badListAbsence), /list absence/)
+
+  // 4. Dropping pre-authorized independent action continuation
+  const dropIndependent = base.replace('该独立动作仍可继续，', '')
+  assert.throws(() => validatePolicyRefusalAndListBoundary('diagnose', dropIndependent), /independent actions/)
 })

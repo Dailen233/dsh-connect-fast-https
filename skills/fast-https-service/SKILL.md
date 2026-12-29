@@ -53,7 +53,7 @@ Fast-Https CLI 提供生命周期操作，当前插件未注册启动、停止�
 同一目标、动作和参数失败后，本轮不自动重试，也不改查其他目标来替代。保留错误码，只说明能确认的原因。
 
 - `SERVER_REQUIRED` 或 `explicit server id is required` 表示目标参数 `server` 缺失或未正确提供，不代表远端执行失败。仅当用户已明确目标、授权允许、精确 ID 已确认且调用次数限制允许时，才可修正参数补充调用一次；用户未明确目标时须先询问，用户限一次调用时须遵守限制，修正后仍失败则停止该项并保留错误。
-- `COMMAND_NOT_ALLOWED`、`REMOTE_COMMAND_FAILED`、`PERMISSION_DENIED` 等真实远端或业务失败，不得借用参数纠正机制自动重试。单项动作失败仅代表该动作在此目标上失败，不得扩大为整台目标不可用，其他已明确授权的独立动作仍可继续。
-- `COMMAND_NOT_ALLOWED` 表示命令被拒绝。`REMOTE_COMMAND_FAILED` 只说明远端执行失败，不能断言策略拒绝或 CLI 不稳定。
+- `COMMAND_NOT_ALLOWED`、`REMOTE_COMMAND_FAILED`、`PERMISSION_DENIED` 等真实远端或业务失败，不得借用参数纠正机制自动重试，也不得与 `NOT_FOUND` 等错误混为一谈。单项动作失败仅代表该动作在此目标上失败，不得扩大为整台目标不可用；仅当用户事先明确要求执行其他独立授权动作、且不违反用户限制也不构成规避时，该独立动作仍可继续，不得借此自行追加替代性补查。
+- 收到 `COMMAND_NOT_ALLOWED` 表示执行策略拒绝（不证明资源存在或不存在），应停止该被拒绝查询并保留错误码；不得自动重试、更换参数、切换服务器或借 `list`、`config show` 等替代动作补查被拒绝对象（尤其在用户仅查单个对象详情或明确禁止补查时）。`REMOTE_COMMAND_FAILED` 只说明远端执行失败，不能断言策略拒绝或 CLI 不稳定。
 - `PERMISSION_DENIED`、`CAPABILITY_UNAVAILABLE` 表示权限或能力受限。`INVALID_ARGUMENT` 需核对参数或响应格式。停止该项，标记缺失证据。
 - `OPERATION_TIMEOUT` 不保证远端已退出。遇到 `AbortError` 立即结束本次任务，不发起后续调用。

@@ -542,3 +542,92 @@ export function validateMinimalCallsAndNoRedundantList(skillName, markdown) {
     )
   }
 }
+
+export function validatePolicyRefusalAndListBoundary(skillName, markdown) {
+  const sections = parseSkillSections(markdown)
+  const failure = sections['失败处理方法'] ?? ''
+  const verify = sections['结果验证方法'] ?? ''
+  assert.ok(failure, `${skillName}: missing section 失败处理方法`)
+
+  // 1. COMMAND_NOT_ALLOWED is policy refusal, stops query, keeps code, does not prove existence/non-existence
+  assertSentence(
+    failure,
+    [
+      /COMMAND_NOT_ALLOWED/,
+      /策略拒绝/,
+      /停止[^。]*被拒绝查询/,
+      /保留错误码/,
+      /(?:不|不得|不能)证明资源存在或不存在/,
+    ],
+    `${skillName}: COMMAND_NOT_ALLOWED must be framed as policy refusal that stops query and does not prove resource existence or non-existence`,
+  )
+  assertNoAffirmativeClause(
+    failure,
+    [/COMMAND_NOT_ALLOWED[^，。；：！？\n]*(?:证明|确认|说明)[^，。；：！？\n]*资源不存在/],
+    `${skillName}: COMMAND_NOT_ALLOWED must not claim resource non-existence`,
+  )
+
+  // 2. No auto-retry, param swap, server switch, or substitute actions (list / config show) after policy refusal
+  assertClauseProhibition(
+    failure,
+    {
+      sentenceCondition: (s) => s.includes('COMMAND_NOT_ALLOWED'),
+      targetPattern: /(?:借|通过|使用)?\s*(?:`?list`?|`?config\s+show`?|替代动作)[^，。；：！？\n]*补查/,
+      forbiddenAffirmative: [
+        /(?:可以|允许|请|建议|可用)[^，。；：！？\n]*(?:`?list`?|config\s*show|替代动作)[^，。；：！？\n]*补查/,
+      ],
+    },
+    `${skillName}: must prohibit unauthorized substitute follow-up queries (list/config show) after COMMAND_NOT_ALLOWED`,
+  )
+
+  // 3. Distinguish pre-authorized independent actions from self-initiated substitute follow-up queries
+  assertSentence(
+    failure,
+    [
+      /事先明确要求/,
+      /独立授权动作/,
+      /不违反用户限制/,
+      /不构成规避/,
+      /独立动作仍可继续/,
+      /不得借此自行追加替代性补查/,
+    ],
+    `${skillName}: must distinguish pre-authorized independent actions from model-initiated substitute follow-up queries`,
+  )
+
+  // 4. Do not conflate COMMAND_NOT_ALLOWED, REMOTE_COMMAND_FAILED, PERMISSION_DENIED, and NOT_FOUND
+  assertClauseProhibition(
+    failure,
+    {
+      sentenceCondition: (s) => (
+        s.includes('COMMAND_NOT_ALLOWED')
+        && s.includes('REMOTE_COMMAND_FAILED')
+        && s.includes('PERMISSION_DENIED')
+        && s.includes('NOT_FOUND')
+      ),
+      targetPattern: /混为一谈|等同|合并/,
+    },
+    `${skillName}: must not conflate COMMAND_NOT_ALLOWED, REMOTE_COMMAND_FAILED, PERMISSION_DENIED, and NOT_FOUND`,
+  )
+
+  // 5. List-absence boundary for site-cert and diagnose
+  if (skillName === 'site-cert' || skillName === 'diagnose') {
+    assert.ok(verify, `${skillName}: missing section 结果验证方法`)
+    assertClauseProhibition(
+      verify,
+      {
+        sentenceCondition: (s) => (
+          /当前返回的列表中未发现该对象/.test(s)
+          && /完整性/.test(s)
+          && /覆盖范围/.test(s)
+          && /命名规则/.test(s)
+          && /权威数据源/.test(s)
+        ),
+        targetPattern: /断言目标资源实际不存在/,
+        forbiddenAffirmative: [
+          /(?:列表中未发现|列表未包含|未在列表中)[^，。；：！？\n]*(?:即可|可以|足以|确认|断言)[^，。；：！？\n]*(?:资源|站点)?(?:实际)?不存在/,
+        ],
+      },
+      `${skillName}: list absence must be stated as not found in returned list and must not assert actual non-existence without authoritative evidence`,
+    )
+  }
+}
