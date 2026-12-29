@@ -40,6 +40,7 @@ import {
   RUNNING_SCENARIO_IDS,
 } from './real-ssh-running-harness.js'
 import {
+  classifyControlledPolicyMarker,
   extractRemoteArgv,
   mountPluginForTest,
   summarizeSubprocessExecution,
@@ -554,11 +555,11 @@ test('RUN-HARNESS-05 RSSH-RUN-01 accepts distinct dynamic runtime metrics and re
 
     // Reject stopped state, pid <= 0, wrong command, negative uptime
     const badCases = [
-      { state: 'stopped' },
-      { pid: 0 },
-      { uptime_seconds: -1 },
-      { requests: null },
-      { command: 'service.status' },
+      { state: 'stopped', expectMsg: /expected runtime state to be running/ },
+      { pid: 0, expectMsg: /pid must be a positive integer/ },
+      { uptime_seconds: -1, expectMsg: /uptime_seconds must be a non-negative number/ },
+      { requests: null, expectMsg: /requests counters must be non-negative numbers/ },
+      { command: 'service.status', expectMsg: /stdout must contain a valid successful JSON envelope/ },
     ]
     for (const bad of badCases) {
       const data = {
@@ -570,7 +571,7 @@ test('RUN-HARNESS-05 RSSH-RUN-01 accepts distinct dynamic runtime metrics and re
         uptime_seconds: 10,
         requests: { active: 0, total: 2 },
         connections: { accepted_total: 2, active: 0, closed_total: 2, rejected_total: 0 },
-        ...('command' in bad ? {} : bad),
+        ...('command' in bad ? {} : Object.fromEntries(Object.entries(bad).filter(([k]) => k !== 'expectMsg'))),
       }
       const env = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses({
         runtimeStatus: {
@@ -585,7 +586,11 @@ test('RUN-HARNESS-05 RSSH-RUN-01 accepts distinct dynamic runtime metrics and re
           }),
         },
       })))
-      await assert.rejects(() => runRsshRun01RuntimeStatus(env), (err) => err?.name === 'AssertionError')
+      await assert.rejects(
+        () => runRsshRun01RuntimeStatus(env),
+        (err) => err?.name === 'AssertionError' && bad.expectMsg.test(err.message),
+      )
+      assert.equal(env.subprocess.spawnCalls.length, 1)
       env.close()
     }
   } finally {
@@ -603,10 +608,10 @@ test('RUN-HARNESS-06 RSSH-RUN-02 config show verifies structure, target site, an
 
     // Bad cases: missing source, relative config_file, wrong listen port, leaked key path
     const badReplies = [
-      { source: '', config_file: '/etc/fast-https/fast-https.json', port: 18081, note: 'ok' },
-      { source: 'disk', config_file: 'relative.json', port: 18081, note: 'ok' },
-      { source: 'disk', config_file: '/etc/fast-https/fast-https.json', port: 9999, note: 'ok' },
-      { source: 'disk', config_file: '/etc/fast-https/fast-https.json', port: 18081, note: cfg.ssh.privateKeyPath },
+      { source: '', config_file: '/etc/fast-https/fast-https.json', port: 18081, note: 'ok', expectMsg: /must return non-empty source/ },
+      { source: 'disk', config_file: 'relative.json', port: 18081, note: 'ok', expectMsg: /config_file must be an absolute path/ },
+      { source: 'disk', config_file: '/etc/fast-https/fast-https.json', port: 9999, note: 'ok', expectMsg: /target site listen ports must include configured httpPort/ },
+      { source: 'disk', config_file: '/etc/fast-https/fast-https.json', port: 18081, note: cfg.ssh.privateKeyPath, expectMsg: /leaked sensitive detail \(privateKeyPath\)/ },
     ]
     for (const item of badReplies) {
       const env = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses({
@@ -632,8 +637,18 @@ test('RUN-HARNESS-06 RSSH-RUN-02 config show verifies structure, target site, an
           }),
         },
       })))
-      await assert.rejects(() => runRsshRun02ConfigShow(env), (err) => err?.name === 'AssertionError')
-      env.close()
+      let caught = null
+      try {
+        await runRsshRun02ConfigShow(env)
+      } catch (err) {
+        caught = err
+      } finally {
+        env.close()
+      }
+      assert.ok(caught !== null && caught.name === 'AssertionError' && item.expectMsg.test(caught.message), `unexpected error: ${caught?.message}`)
+      for (const view of [caught.message, caught.stack ?? '', inspect(caught)]) {
+        assert.equal(view.includes(cfg.ssh.privateKeyPath), false, 'error leaked synthetic privateKeyPath')
+      }
     }
   } finally {
     await fx.cleanup()
@@ -675,14 +690,19 @@ test('RUN-HARNESS-07 RSSH-RUN-03 and RSSH-RUN-04 enforce site list/show cross-co
         }),
       },
     })))
-    await assert.rejects(() => runRsshRun03SiteList(disabledEnv), (err) => err?.name === 'AssertionError')
+    await assert.rejects(
+      () => runRsshRun03SiteList(disabledEnv),
+      (err) => err?.name === 'AssertionError' && /target site must be enabled/.test(err.message),
+    )
     disabledEnv.close()
 
-    // Mismatched server_name or source file fails RSSH-RUN-04
+    // Mismatched source file, server_name, listen port, and empty location (each isolated!)
+    const validLocation = [{ url: '/', type: 'local', root: '/var/www/fh-running-lab', index: ['index.html'] }]
     for (const mismatch of [
-      { source: '/etc/fast-https/conf.d/other.json', server_name: SYNTH_SERVER_NAME, listen: [18081] },
-      { source: '/etc/fast-https/conf.d/lab-site.json', server_name: 'wrong.local', listen: [18081] },
-      { source: '/etc/fast-https/conf.d/lab-site.json', server_name: SYNTH_SERVER_NAME, listen: [19090] },
+      { source: '/etc/fast-https/conf.d/other.json', server_name: SYNTH_SERVER_NAME, listen: [18081], location: validLocation, expectMsg: /site source file must match site\.list file/ },
+      { source: '/etc/fast-https/conf.d/lab-site.json', server_name: 'wrong.local', listen: [18081], location: validLocation, expectMsg: /server_name must match site\.list/ },
+      { source: '/etc/fast-https/conf.d/lab-site.json', server_name: SYNTH_SERVER_NAME, listen: [19090], location: validLocation, expectMsg: /listen array must include configured httpPort/ },
+      { source: '/etc/fast-https/conf.d/lab-site.json', server_name: SYNTH_SERVER_NAME, listen: [18081], location: [], expectMsg: /site location must be non-empty/ },
     ]) {
       const env = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses({
         siteShow: {
@@ -695,13 +715,16 @@ test('RUN-HARNESS-07 RSSH-RUN-03 and RSSH-RUN-04 enforce site list/show cross-co
               name: SYNTH_SITE,
               source: mismatch.source,
               merged: false,
-              server: { listen: mismatch.listen, server_name: mismatch.server_name, location: [] },
+              server: { listen: mismatch.listen, server_name: mismatch.server_name, location: mismatch.location },
             },
             warnings: [],
           }),
         },
       })))
-      await assert.rejects(() => runRsshRun04SiteShow(env), (err) => err?.name === 'AssertionError')
+      await assert.rejects(
+        () => runRsshRun04SiteShow(env),
+        (err) => err?.name === 'AssertionError' && mismatch.expectMsg.test(err.message),
+      )
       env.close()
     }
   } finally {
@@ -729,7 +752,10 @@ test('RUN-HARNESS-08 RSSH-RUN-05 accepts legal empty cert list and rejects failu
         }),
       },
     })))
-    await assert.rejects(() => runRsshRun05CertList(errEnv), (err) => err?.name === 'AssertionError')
+    await assert.rejects(
+      () => runRsshRun05CertList(errEnv),
+      (err) => err?.name === 'AssertionError' && /expected exit code 0/.test(err.message),
+    )
     errEnv.close()
 
     // Non-empty list fails when expectation is 'empty'
@@ -745,7 +771,10 @@ test('RUN-HARNESS-08 RSSH-RUN-05 accepts legal empty cert list and rejects failu
         }),
       },
     })))
-    await assert.rejects(() => runRsshRun05CertList(nonEmptyEnv), (err) => err?.name === 'AssertionError')
+    await assert.rejects(
+      () => runRsshRun05CertList(nonEmptyEnv),
+      (err) => err?.name === 'AssertionError' && /expected legal empty certificates list/.test(err.message),
+    )
     nonEmptyEnv.close()
   } finally {
     await fx.cleanup()
@@ -761,17 +790,20 @@ test('RUN-HARNESS-09 RSSH-RUN-06 cert check preserves official NOT_FOUND exit 9 
     goodEnv.close()
 
     const badCases = [
-      { exitCode: 1, stdout: JSON.stringify({ ok: false, command: 'cert.check', error: { code: 'NOT_FOUND', message: 'missing' } }), stderr: '' },
-      { exitCode: 9, stdout: JSON.stringify({ ok: false, command: 'config.validate', error: { code: 'NOT_FOUND', message: 'missing' } }), stderr: '' },
-      { exitCode: 255, stdout: '', stderr: 'Permission denied (publickey).' },
-      { exitCode: 126, stdout: '', stderr: 'Permission denied' },
-      { exitCode: 127, stdout: '', stderr: 'not found' },
-      { exitCode: 64, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n' },
-      { exitCode: 9, stdout: 'not-json', stderr: '' },
+      { exitCode: 1, stdout: JSON.stringify({ ok: false, command: 'cert.check', error: { code: 'NOT_FOUND', message: 'missing' } }), stderr: '', expectMsg: /exit code must match official code 9 for NOT_FOUND/ },
+      { exitCode: 9, stdout: JSON.stringify({ ok: false, command: 'config.validate', error: { code: 'NOT_FOUND', message: 'missing' } }), stderr: '', expectMsg: /JSON command must be cert\.check/ },
+      { exitCode: 255, stdout: '', stderr: 'Permission denied (publickey).', expectMsg: /stdout must contain a valid, complete Fast-Https JSON business envelope/ },
+      { exitCode: 126, stdout: '', stderr: 'Permission denied', expectMsg: /stdout must contain a valid, complete Fast-Https JSON business envelope/ },
+      { exitCode: 127, stdout: '', stderr: 'not found', expectMsg: /stdout must contain a valid, complete Fast-Https JSON business envelope/ },
+      { exitCode: 64, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n', expectMsg: /stdout must contain a valid, complete Fast-Https JSON business envelope/ },
+      { exitCode: 9, stdout: 'not-json', stderr: '', expectMsg: /stdout must contain a valid, complete Fast-Https JSON business envelope/ },
     ]
     for (const bad of badCases) {
       const env = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses({ certCheck: bad })))
-      await assert.rejects(() => runRsshRun06CertCheck(env), (err) => err?.name === 'AssertionError')
+      await assert.rejects(
+        () => runRsshRun06CertCheck(env),
+        (err) => err?.name === 'AssertionError' && bad.expectMsg.test(err.message),
+      )
       env.close()
     }
   } finally {
@@ -779,26 +811,104 @@ test('RUN-HARNESS-09 RSSH-RUN-06 cert check preserves official NOT_FOUND exit 9 
   }
 })
 
-test('RUN-HARNESS-10 RSSH-RUN-08 requires exact controlled COMMAND_NOT_ALLOWED evidence with zero leak and zero retry', async () => {
+test('RUN-HARNESS-10 RSSH-RUN-08 requires independent exact protocol marker evidence with zero leak and zero retry', async () => {
+  // Direct unit checks on independent test-layer classifier (never invokes production classifier)
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED', false), 'exact_policy_denied_marker')
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED\n', false), 'exact_policy_denied_marker')
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED\r\n', false), 'exact_policy_denied_marker')
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED\n', true), 'truncated')
+  assert.equal(classifyControlledPolicyMarker('ForceCommand: command not allowed\n', false), 'unmatched')
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED: EXTRA\n', false), 'unmatched')
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED\nextra\n', false), 'unmatched')
+  assert.equal(classifyControlledPolicyMarker('prefix FAST_HTTPS_SSH_POLICY_DENIED\n', false), 'unmatched')
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED suffix\n', false), 'unmatched')
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED\n\n', false), 'unmatched')
+  assert.equal(classifyControlledPolicyMarker('FAST_HTTPS_SSH_POLICY_DENIED\r', false), 'unmatched')
+
   const fx = await createRunningFixtureDir()
   try {
     const cfg = await loadRealSshRunningConfig(fx.env, { homeDir: fx.fakeHome })
-    const goodEnv = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses()))
-    await runRsshRun08PolicyDenied(goodEnv)
-    assert.equal(goodEnv.subprocess.spawnCalls.length, 1)
-    goodEnv.close()
+    // Positive cases: exact marker with LF, CRLF, or bare
+    for (const stderr of ['FAST_HTTPS_SSH_POLICY_DENIED\n', 'FAST_HTTPS_SSH_POLICY_DENIED\r\n', 'FAST_HTTPS_SSH_POLICY_DENIED']) {
+      const goodEnv = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses({
+        policyDenied: { exitCode: 64, stdout: '', stderr, stderrTruncated: false },
+      })))
+      const out = await runRsshRun08PolicyDenied(goodEnv)
+      assert.equal(goodEnv.subprocess.spawnCalls.length, 1)
+      assert.equal(out.result.error.code, 'COMMAND_NOT_ALLOWED')
+      assert.equal(out.result.untrusted, true)
+      assert.equal(out.result.server_id, cfg.serverId)
+      assert.equal(out.renderedText.includes('FAST_HTTPS_SSH_POLICY_DENIED'), false)
+      goodEnv.close()
+    }
 
     const badCases = [
-      { exitCode: 64, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n', stderrTruncated: true },
-      { exitCode: 64, stdout: 'noise', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n', stderrTruncated: false },
-      { exitCode: 65, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n', stderrTruncated: false },
-      { exitCode: 64, stdout: '', stderr: 'FH_LAB_POLICY_DENIED\n', stderrTruncated: false },
-      { exitCode: 255, stdout: '', stderr: 'Connection refused', stderrTruncated: false },
+      // Accepted by production classifier, MUST be rejected by independent lab protocol evidence!
+      { label: 'ForceCommand text', exitCode: 64, stdout: '', stderr: 'ForceCommand: command not allowed\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      { label: 'SSH ForceCommand text', exitCode: 64, stdout: '', stderr: 'SSH ForceCommand: command not allowed.\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      { label: 'generic execution policy text', exitCode: 64, stdout: '', stderr: 'Command rejected by SSH execution policy.\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      { label: 'marker with reason suffix', exitCode: 64, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED: EXTRA_REASON\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      // Extra diagnostic line, prefix/suffix, extra newline
+      { label: 'marker with extra line', exitCode: 64, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\nextra diagnostic line\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      { label: 'marker with prefix', exitCode: 64, stdout: '', stderr: 'prefix FAST_HTTPS_SSH_POLICY_DENIED\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      { label: 'marker with suffix', exitCode: 64, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED suffix\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      { label: 'marker with double newline', exitCode: 64, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      // Truncated stderr, non-empty / whitespace stdout, wrong exit code, lab-only marker, SSH 255
+      { label: 'truncated stderr', exitCode: 64, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n', stderrTruncated: true, expectMsg: /truncated stderr cannot prove policy denial/ },
+      { label: 'non-empty stdout', exitCode: 64, stdout: 'noise', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n', stderrTruncated: false, expectMsg: /requires empty untruncated stdout/ },
+      { label: 'whitespace stdout', exitCode: 64, stdout: '   \n', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n', stderrTruncated: false, expectMsg: /requires empty untruncated stdout/ },
+      { label: 'wrong exit code 65', exitCode: 65, stdout: '', stderr: 'FAST_HTTPS_SSH_POLICY_DENIED\n', stderrTruncated: false, expectMsg: /exit code did not match configured policy exit code/ },
+      { label: 'FH_LAB_POLICY_DENIED', exitCode: 64, stdout: '', stderr: 'FH_LAB_POLICY_DENIED\n', stderrTruncated: false, expectMsg: /exact controlled policy protocol marker/ },
+      { label: 'SSH 255 refused', exitCode: 255, stdout: '', stderr: 'Connection refused', stderrTruncated: false, expectMsg: /exit code did not match configured policy exit code/ },
     ]
     for (const bad of badCases) {
       const env = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses({ policyDenied: bad })))
-      await assert.rejects(() => runRsshRun08PolicyDenied(env), (err) => err?.name === 'AssertionError')
-      env.close()
+      let caught = null
+      try {
+        await runRsshRun08PolicyDenied(env)
+      } catch (err) {
+        caught = err
+      } finally {
+        env.close()
+      }
+      assert.equal(env.subprocess.spawnCalls.length, 1, `unexpected retry count on ${bad.label}`)
+      assert.ok(
+        caught !== null && caught.name === 'AssertionError' && bad.expectMsg.test(caught.message),
+        `case "${bad.label}" failed with unexpected error: ${caught?.message}`,
+      )
+      for (const view of [caught.message, caught.stack ?? '', inspect(caught)]) {
+        assert.equal(view.includes('FAST_HTTPS_SSH_POLICY_DENIED'), false, `error leaked marker for ${bad.label}`)
+        assert.equal(view.includes(cfg.ssh.privateKeyPath), false, `error leaked key path for ${bad.label}`)
+      }
+    }
+
+    // RSSH-RUN-07 must also reject ForceCommand text at step 08
+    const auditBadEnv = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses({
+      policyDenied: { exitCode: 64, stdout: '', stderr: 'ForceCommand: command not allowed\n', stderrTruncated: false },
+    })))
+    await assert.rejects(
+      () => runRsshRun07ExtendedSecurityAudit(auditBadEnv),
+      (err) => err?.name === 'AssertionError' && /exact controlled policy protocol marker/.test(err.message),
+    )
+    auditBadEnv.close()
+
+    // Echoed raw controlled policy marker in rendered output must fail audit without leaking marker
+    const leakEnv = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses()))
+    const siteTool = leakEnv.ctx.registered.get('fast_https_site')
+    const origRender = siteTool.output.render
+    siteTool.output.render = () => [{ type: 'text', text: '[untrusted data]\nFAST_HTTPS_SSH_POLICY_DENIED' }]
+    let leakErr = null
+    try {
+      await runRsshRun08PolicyDenied(leakEnv)
+    } catch (err) {
+      leakErr = err
+    } finally {
+      siteTool.output.render = origRender
+      leakEnv.close()
+    }
+    assert.ok(leakErr !== null && /leaked sensitive detail \(raw controlled policy marker\)/.test(leakErr.message))
+    for (const view of [leakErr.message, leakErr.stack ?? '', inspect(leakErr)]) {
+      assert.equal(view.includes('FAST_HTTPS_SSH_POLICY_DENIED'), false)
     }
   } finally {
     await fx.cleanup()
@@ -821,21 +931,33 @@ test('RUN-HARNESS-11 RSSH-RUN-07 runs all 7 extended checks without service stat
 
     // Multi-block render leak, missing text, throwing AssertionError, Array Proxy length trap
     const hostileCases = [
-      () => [{ type: 'text', text: '[untrusted data]' }, { type: 'text', text: `leak ${cfg.ssh.privateKeyPath}` }],
-      () => [{ type: 'text', text: '[untrusted data]' }, { type: 'text' }],
-      () => { throw new assert.AssertionError({ message: `boom ${cfg.ssh.privateKeyPath}` }) },
-      () => new Proxy([], {
-        get(_t, prop) {
-          if (prop === 'length') throw new Error(`proxy leak ${cfg.ssh.privateKeyPath}`)
-          return undefined
-        },
-      }),
+      { fn: () => [{ type: 'text', text: '[untrusted data]' }, { type: 'text', text: `leak ${cfg.ssh.privateKeyPath}` }], expectMsg: /leaked sensitive detail \(privateKeyPath\)/ },
+      { fn: () => [{ type: 'text', text: '[untrusted data]' }, { type: 'text' }], expectMsg: /text block #1 must include a string text field/ },
+      { fn: () => { throw new assert.AssertionError({ message: `boom ${cfg.ssh.privateKeyPath}` }) }, expectMsg: /output\.render threw an unexpected exception/ },
+      {
+        fn: () => new Proxy([], {
+          get(_t, prop) {
+            if (prop === 'length') throw new Error(`proxy leak ${cfg.ssh.privateKeyPath}`)
+            return undefined
+          },
+        }),
+        expectMsg: /output\.render must return a non-empty array of output blocks/,
+      },
+      {
+        fn: () => new Proxy([{ type: 'text', text: '[untrusted data]' }], {
+          getOwnPropertyDescriptor(_t, prop) {
+            if (prop === 'length') throw new Error(`proxy descriptor leak ${cfg.ssh.privateKeyPath}`)
+            return Object.getOwnPropertyDescriptor(_t, prop)
+          },
+        }),
+        expectMsg: /output\.render result could not be safely audited/,
+      },
     ]
-    for (const renderFn of hostileCases) {
+    for (const item of hostileCases) {
       const env = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses()))
       const tool = env.ctx.registered.get('fast_https_runtime')
       const originalRender = tool.output.render
-      tool.output.render = renderFn
+      tool.output.render = item.fn
       let caught = null
       try {
         await runRsshRun01RuntimeStatus(env)
@@ -845,7 +967,7 @@ test('RUN-HARNESS-11 RSSH-RUN-07 runs all 7 extended checks without service stat
         tool.output.render = originalRender
         env.close()
       }
-      assert.ok(caught !== null)
+      assert.ok(caught !== null && caught.name === 'AssertionError' && item.expectMsg.test(caught.message), `unexpected error: ${caught?.message}`)
       for (const view of [caught.message, caught.stack ?? '', inspect(caught)]) {
         assert.equal(view.includes(cfg.ssh.privateKeyPath), false, 'error leaked synthetic privateKeyPath')
       }
@@ -866,47 +988,117 @@ test('RUN-HARNESS-12 pre-spawn guard blocks wrong port/host/key/known_hosts/opti
     // Valid first invocation passes
     guard01({ argv: buildLiteralSshArgv(cfg, validRemote) })
     // Extra unexpected second spawn (retry) blocked BEFORE child_process.spawn
-    assert.throws(() => guard01({ argv: buildLiteralSshArgv(cfg, validRemote) }), (err) => err?.name === 'AssertionError')
+    assert.throws(
+      () => guard01({ argv: buildLiteralSshArgv(cfg, validRemote) }),
+      (err) => err?.name === 'AssertionError' && /blocked unexpected extra SSH spawn/.test(err.message),
+    )
 
     // Wrong port, user, key, known_hosts, extra -o, wrong remote command all fail before spawn
     const badArgvs = [
-      buildLiteralSshArgv(cfg, validRemote, { port: 22290 }),
-      buildLiteralSshArgv(cfg, validRemote, { user: 'other' }),
-      buildLiteralSshArgv(cfg, validRemote, { privateKeyPath: '/tmp/other_key' }),
-      buildLiteralSshArgv(cfg, validRemote, { knownHostsFile: '/tmp/other_kh' }),
-      buildLiteralSshArgv(cfg, validRemote, { extraOpts: ['-o', 'LogLevel=DEBUG'] }),
-      buildLiteralSshArgv(cfg, [SYNTH_CLI, 'service', 'status', '--json']),
+      { argv: buildLiteralSshArgv(cfg, validRemote, { port: 22290 }), expectMsg: /port did not match/ },
+      { argv: buildLiteralSshArgv(cfg, validRemote, { user: 'other' }), expectMsg: /destination user@host did not match/ },
+      { argv: buildLiteralSshArgv(cfg, validRemote, { privateKeyPath: '/tmp/other_key' }), expectMsg: /IdentityFile did not match/ },
+      { argv: buildLiteralSshArgv(cfg, validRemote, { knownHostsFile: '/tmp/other_kh' }), expectMsg: /UserKnownHostsFile did not match/ },
+      { argv: buildLiteralSshArgv(cfg, validRemote, { extraOpts: ['-o', 'LogLevel=DEBUG'] }), expectMsg: /unauthorized -o option/ },
+      { argv: buildLiteralSshArgv(cfg, [SYNTH_CLI, 'service', 'status', '--json']), expectMsg: /remote CLI path or command arguments did not match/ },
     ]
-    for (const badArgv of badArgvs) {
+    for (const item of badArgvs) {
       const freshGuard = createRunningPreSpawnGuard(plan01)
       let caught = null
       try {
-        freshGuard({ argv: badArgv })
+        freshGuard({ argv: item.argv })
       } catch (err) {
         caught = err
       }
-      assert.ok(caught !== null && caught.name === 'AssertionError')
+      assert.ok(
+        caught !== null && caught.name === 'AssertionError' && item.expectMsg.test(caught.message),
+        `unexpected guard error: ${caught?.message}`,
+      )
       assert.equal(caught.message.includes(cfg.ssh.privateKeyPath), false)
     }
 
-    // Missing execution record fails assertSingleSshRunningExecution
+    // Missing execution record fails assertSingleSshRunningExecution with exact record count message
     const omitEnv = createSyntheticRunningEnv(cfg, (remoteArgv, spawnArgv, idx) => ({
       ...routeByRemoteArgv(officialRunningResponses())(remoteArgv, spawnArgv, idx),
       omitRecord: true,
     }))
-    await assert.rejects(() => runRsshRun01RuntimeStatus(omitEnv), (err) => err?.name === 'AssertionError')
+    await assert.rejects(
+      () => runRsshRun01RuntimeStatus(omitEnv),
+      (err) => err?.name === 'AssertionError' && /must produce exactly one execution record/.test(err.message),
+    )
+    assert.equal(omitEnv.subprocess.spawnCalls.length, 1)
+    assert.equal(omitEnv.subprocess.executionRecords.length, 0)
     omitEnv.close()
 
-    // Local transport fallback fails assertSingleSshRunningExecution
+    // Duplicate execution record fails with exact record count message
+    const dupEnv = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses()))
+    await dupEnv.ctx.registered.get('fast_https_runtime').execute(
+      { action: 'status', server: cfg.serverId },
+      { signal: dupEnv.signal },
+    )
+    dupEnv.subprocess.executionRecords.push(dupEnv.subprocess.executionRecords[0])
+    assert.equal(dupEnv.subprocess.spawnCalls.length, 1)
+    assert.equal(dupEnv.subprocess.executionRecords.length, 2)
+    assert.throws(
+      () => assertSingleSshRunningExecution(dupEnv, 0, 0, validRemote, 'R02 dup check'),
+      (err) => err?.name === 'AssertionError' && /must produce exactly one execution record/.test(err.message),
+    )
+    dupEnv.close()
+
+    // Positive SSH control sample passes assertSingleSshRunningExecution
+    const controlEnv = createSyntheticRunningEnv(cfg, routeByRemoteArgv(officialRunningResponses()))
+    await controlEnv.ctx.registered.get('fast_https_runtime').execute(
+      { action: 'status', server: cfg.serverId },
+      { signal: controlEnv.signal },
+    )
+    assert.equal(controlEnv.subprocess.spawnCalls.length, 1)
+    assert.equal(controlEnv.subprocess.executionRecords.length, 1)
+    assert.equal(controlEnv.subprocess.executionRecords[0].index, 0)
+    assert.equal(controlEnv.subprocess.executionRecords[0].transport, 'ssh')
+    const okRec = assertSingleSshRunningExecution(controlEnv, 0, 0, validRemote, 'R02 control')
+    assert.equal(okRec.transport, 'ssh')
+    controlEnv.close()
+
+    // Local transport fallback MUST actually execute the tool and fail specifically on transport assertion
     const fallbackEnv = createSyntheticRunningEnv(cfg, (remoteArgv, spawnArgv, idx) => ({
       ...routeByRemoteArgv(officialRunningResponses())(remoteArgv, spawnArgv, idx),
       overrideRecord: { transport: 'local' },
     }))
-    assert.throws(
-      () => assertSingleSshRunningExecution(fallbackEnv, 0, 0, validRemote, 'test'),
-      (err) => err?.name === 'AssertionError',
+    await fallbackEnv.ctx.registered.get('fast_https_runtime').execute(
+      { action: 'status', server: cfg.serverId },
+      { signal: fallbackEnv.signal },
     )
+    assert.equal(fallbackEnv.subprocess.spawnCalls.length, 1)
+    assert.equal(fallbackEnv.subprocess.executionRecords.length, 1)
+    assert.equal(fallbackEnv.subprocess.executionRecords[0].index, 0)
+    assert.equal(fallbackEnv.subprocess.executionRecords[0].transport, 'local')
+    let fbErr = null
+    try {
+      assertSingleSshRunningExecution(fallbackEnv, 0, 0, validRemote, 'R02 transport check')
+    } catch (err) {
+      fbErr = err
+    }
+    assert.ok(
+      fbErr !== null && fbErr.name === 'AssertionError' && /execution record must use ssh transport/.test(fbErr.message),
+      `expected transport assertion failure, got: ${fbErr?.message}`,
+    )
+    for (const view of [fbErr.message, fbErr.stack ?? '', inspect(fbErr)]) {
+      assert.equal(view.includes(cfg.ssh.privateKeyPath), false)
+    }
     fallbackEnv.close()
+
+    // Also verify runRsshRun01RuntimeStatus fails specifically on transport assertion
+    const fallbackEnv2 = createSyntheticRunningEnv(cfg, (remoteArgv, spawnArgv, idx) => ({
+      ...routeByRemoteArgv(officialRunningResponses())(remoteArgv, spawnArgv, idx),
+      overrideRecord: { transport: 'local' },
+    }))
+    await assert.rejects(
+      () => runRsshRun01RuntimeStatus(fallbackEnv2),
+      (err) => err?.name === 'AssertionError' && /execution record must use ssh transport/.test(err.message),
+    )
+    assert.equal(fallbackEnv2.subprocess.spawnCalls.length, 1)
+    assert.equal(fallbackEnv2.subprocess.executionRecords.length, 1)
+    fallbackEnv2.close()
 
     // Package manifest excludes test files
     const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))

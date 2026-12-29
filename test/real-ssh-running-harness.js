@@ -799,10 +799,16 @@ export async function runRsshRun08PolicyDenied(env, label = 'RSSH-RUN-08 policy 
     label,
   )
   safeAssert(record.exitCode === env.cfg.running.expectPolicyExitCode, `${label} exit code did not match configured policy exit code`)
-  safeAssert(record.stdoutBlank === true && record.stdoutTruncated === false, `${label} requires blank untruncated stdout`)
+  safeAssert(
+    record.stdoutEmpty === true && record.stdoutBlank === true && record.stdoutTruncated === false,
+    `${label} requires empty untruncated stdout`,
+  )
   safeAssert(record.stderrTruncated === false, `${label} truncated stderr cannot prove policy denial`)
   safeAssert(record.envelope.parsedJson === false, `${label} must not contain business JSON`)
-  safeAssert(record.sshFailureCategory === 'remote_policy_denied', `${label} expected remote_policy_denied classification`)
+  safeAssert(
+    record.controlledPolicyMarker === 'exact_policy_denied_marker',
+    `${label} independent protocol evidence failed: stderr did not match exact controlled policy protocol marker`,
+  )
 
   safeAssert(result.success === false, `${label} policy-denied call must fail`)
   safeAssert(result.server_id === env.cfg.serverId, `${label} returned unexpected server_id`)
