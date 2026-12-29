@@ -47,12 +47,13 @@ test('REAL-CLI-01 plugin mounts and executes list, probe, info, service status, 
     assert.deepEqual([...ctx.registered.keys()].sort(), [
       'fast_https_cert',
       'fast_https_config',
+      'fast_https_logs',
       'fast_https_runtime',
       'fast_https_server',
       'fast_https_service',
       'fast_https_site',
     ])
-    for (const forbidden of ['fast_https_files', 'fast_https_logs', 'fast_https_lifecycle']) {
+    for (const forbidden of ['fast_https_files', 'fast_https_lifecycle']) {
       assert.equal(ctx.registered.has(forbidden), false)
     }
 

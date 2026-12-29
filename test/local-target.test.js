@@ -29,7 +29,7 @@ for (const entry of [local, remote]) {
     const { registry, calls } = setup([entry])
     const target = registry.require(entry.id)
     for (const key of ['list', 'readFile', 'probe', 'setDiscoveredRoots']) assert.equal(target[key], undefined)
-    assert.equal((await registry.readLogs(entry.id)).error.code, 'CAPABILITY_UNAVAILABLE')
+    assert.equal((await registry.readLogs(entry.id)).error.code, 'INVALID_ARGUMENT')
     assert.equal(calls.length, 0)
     assert.equal((await registry.probe(entry.id, signal)).success, true)
     assert.equal(calls.length, 1)
