@@ -1197,7 +1197,7 @@ export function assertNoFailureSensitiveLeak(payload, cfg, label, extraForbidden
  * @param {readonly [string, string][]} [extraForbidden=[]]
  * @returns {string}
  */
-function renderAndAuditFailureOutput(tool, args, result, cfg, label, extraForbidden = []) {
+export function renderAndAuditFailureOutput(tool, args, result, cfg, label, extraForbidden = []) {
   assertNoFailureSensitiveLeak(result, cfg, `${label} result`, extraForbidden)
   let rendered
   try {
@@ -2087,3 +2087,5 @@ export function createFailurePreSpawnGuard(plan) {
     assertCapturedSshInvocationArgv(argv, plan.targetCfg, plan.expectedRemoteArgv, `pre-spawn SSH guard (${plan.label})`)
   }
 }
+
+export { renderAndAuditFailureOutput as renderAndAuditModelOutput }

@@ -35,6 +35,27 @@ const DIAG_HOST_KEY_ALGORITHM_MISMATCH = /unable to negotiate with .* no matchin
 const DIAG_UNKNOWN_HOST_KEY = /the authenticity of host .* can'?t be established|no [a-z0-9-]+ host key is known for\b/i
 const DIAG_CONFLICTING_SSH_FAILURE = /permission denied\s*\([^)]*(?:publickey|password|keyboard-interactive|gssapi|hostbased)[^)]*\)|connection refused|connection timed out|network is unreachable|no route to host/i
 const DIAG_GENERIC_HOST_KEY_FAILED = /host key verification failed/i
+const LAB_CONTROLLED_POLICY_MARKER = /^FAST_HTTPS_SSH_POLICY_DENIED(?:\r?\n)?$/
+
+/**
+ * Independent, test-layer protocol evidence check for the isolated lab's
+ * controlled ForceCommand denial marker.
+ *
+ * Intentionally does NOT call production `classifySshFailure()` or
+ * `isExplicitRemotePolicyDenial()`. Accepts ONLY the exact controlled marker
+ * (`FAST_HTTPS_SSH_POLICY_DENIED`) with an optional single trailing LF or CRLF
+ * when stderr is not truncated. Returns a finite safe enum without retaining
+ * raw stderr.
+ *
+ * @param {string | undefined} stderr
+ * @param {boolean} [stderrTruncated=false]
+ * @returns {'exact_policy_denied_marker' | 'truncated' | 'unmatched'}
+ */
+export function classifyControlledPolicyMarker(stderr, stderrTruncated = false) {
+  if (stderrTruncated) return 'truncated'
+  const text = String(stderr ?? '')
+  return LAB_CONTROLLED_POLICY_MARKER.test(text) ? 'exact_policy_denied_marker' : 'unmatched'
+}
 
 /**
  * Independent, test-layer host-key diagnostic classifier that distinguishes
@@ -129,7 +150,9 @@ export function extractRemoteArgv(argv) {
 export function summarizeSubprocessExecution(input) {
   const remoteArgv = Object.freeze([...(input.remoteArgv ?? [])])
   const commandKey = remoteArgv.length >= 3 ? `${remoteArgv[1]} ${remoteArgv[2]}` : ''
-  const trimmedStdout = String(input.stdout ?? '').trim()
+  const rawStdout = String(input.stdout ?? '')
+  const stdoutEmpty = rawStdout.length === 0
+  const trimmedStdout = rawStdout.trim()
   const stdoutBlank = trimmedStdout.length === 0
 
   let parsedJson = false
@@ -208,6 +231,15 @@ export function summarizeSubprocessExecution(input) {
     }
   }
 
+  /** @type {'exact_policy_denied_marker' | 'truncated' | 'unmatched' | null} */
+  const controlledPolicyMarker = (
+    input.transport === 'ssh'
+    && !input.spawnError
+    && input.signal === null
+  )
+    ? classifyControlledPolicyMarker(input.stderr, Boolean(input.stderrTruncated))
+    : null
+
   return Object.freeze({
     index: input.index,
     transport: input.transport,
@@ -218,11 +250,13 @@ export function summarizeSubprocessExecution(input) {
     spawnError: Boolean(input.spawnError),
     spawnErrorCode: input.spawnError && typeof input.spawnErrorCode === 'string' ? input.spawnErrorCode : null,
     terminated: Boolean(input.terminated),
+    stdoutEmpty,
     stdoutBlank,
     stdoutTruncated: Boolean(input.stdoutTruncated),
     stderrTruncated: Boolean(input.stderrTruncated),
     sshFailureCategory,
     hostKeyDiagnostic,
+    controlledPolicyMarker,
     envelope: Object.freeze({
       parsedJson,
       parseFailed,
