@@ -1406,3 +1406,47 @@ test('R02B-05 rejects explicit null/empty/non-string/mismatched command in log e
   assert.equal(matched.success, false)
   assert.equal(matched.error.code, 'PERMISSION_DENIED')
 })
+
+// R04C-BOUNDARIES: limit=1/50/200 exact limit+1 behavior and tight maxReadBytes non-empty error
+test('R04C-BOUNDARIES verifies limit=1/50/200 limit+1 truncation and tight maxReadBytes never fakes empty logs', async () => {
+  const mkRecords = (n) => Array.from({ length: n }, (_, i) => ({
+    time: '2026-12-29T22:30:00.000+08:00',
+    kind: 'access',
+    method: 'GET',
+    path: `/b/${i}`,
+    status: 502,
+  }))
+  const seq = [
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope(mkRecords(2), { limit: 2, range_complete: true })) },
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope(mkRecords(51), { limit: 51, range_complete: true })) },
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope(mkRecords(201), { limit: 201, range_complete: true })) },
+    { exitCode: 0, stdout: '{"ok":true,"command":"logs.access"', stdoutTruncated: true },
+  ]
+  const subprocess = createMockSubprocess((_entry, idx) => seq[idx])
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const signal = new AbortController().signal
+
+  for (const [idx, expected] of [1, 50, 200].entries()) {
+    const res = await tool.execute({ action: 'access', server: 'local-lab', limit: expected }, { signal })
+    assert.deepEqual(
+      subprocess.calls[idx].argv,
+      ['fast-https', 'logs', 'access', '--since', '30m', '--limit', String(expected + 1), '--json'],
+    )
+    assert.equal(res.success, true)
+    assert.equal(res.data.limit_truncated, true)
+    assert.equal(res.data.truncated, true)
+    assert.ok(res.data.returned_count <= expected)
+    const rendered = tool.output.render({ action: 'access', server: 'local-lab' }, res)[0].text
+    assert.ok(Buffer.byteLength(rendered, 'utf8') <= 32768)
+  }
+
+  const tightSub = createMockSubprocess(() => seq[3])
+  const tightCtx = mountWithServers(LOCAL_ONLY, tightSub, { maxReadBytes: 128 })
+  const tightTool = tightCtx.registered.get('fast_https_logs')
+  const trunc = await tightTool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(tightSub.calls[0].maxReadBytes, 128)
+  assert.equal(trunc.success, false)
+  assert.equal(trunc.error.code, 'INVALID_ARGUMENT')
+  assert.equal(trunc.data, undefined)
+})

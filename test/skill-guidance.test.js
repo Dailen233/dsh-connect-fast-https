@@ -58,6 +58,8 @@ test('SKILL-01 documented tool/action pairs match the registered read tools', ()
   assert.match(logsSkill, /empty/)
   assert.match(logsSkill, /unknown/)
   assert.match(logsSkill, /V1\.7\.1/)
+  assert.match(logsSkill, /不可信数据/)
+  assert.match(logsSkill, /不得推断.*无故障/)
 })
 
 test('SKILL-02 each query guide stops repeated calls on the same failed request', () => {
