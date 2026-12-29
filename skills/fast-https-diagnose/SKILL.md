@@ -26,7 +26,7 @@ description: Fast-Https 只读故障排查与综合诊断指引。用户报告�
 ## 推荐执行步骤
 
 1. 从 `fast_https_service status` 开始。分别记录状态、已探测端口与时间。没有直接访问证据时，不宣称所有网站均不可用。
-2. 需要运行指标且在用户查询范围内时用 `fast_https_runtime status`。不得为消除证据冲突而超出用户范围，用户仅要求 `service status` 时不得擅自增加 `fast_https_runtime status` 或其他查询。运行时接口不可达不代表进程一定停止。未注册 `fast_https_logs`，说明缺少日志证据。
+2. 需要运行指标且在用户查询范围内时用 `fast_https_runtime status`。不得为消除证据冲突而超出用户范围，用户仅要求 `service status` 时不得擅自增加 `fast_https_runtime status` 或其他查询。运行时接口不可达不代表进程一定停止。需要日志证据且在授权范围内时，按需调用 `fast_https_logs access` 或 `fast_https_logs error`（仅开放活动文件只读查询，不支持 `logs query`/`system`/`safe` 或任意路径；若远端返回 `COMMAND_NOT_ALLOWED` 或 `PERMISSION_DENIED`，保留证据缺口且不得绕过）。
 3. 502 可核对对应站点与上游配置。配置问题优先校验，确需对照时再取脱敏视图。仅在涉及 TLS 且授权允许时检查证书。
 4. 某项失败时保留错误码和证据缺口。只继续能独立回答问题的已授权步骤。信息足够时停止，不为填表遍历全部工具。
 
@@ -37,6 +37,7 @@ description: Fast-Https 只读故障排查与综合诊断指引。用户报告�
 - `fast_https_site list`、`fast_https_site show`
 - `fast_https_config test`、`fast_https_config show`
 - `fast_https_cert list`、`fast_https_cert check`
+- `fast_https_logs access`、`fast_https_logs error`
 
 ## 权限和风险要求
 

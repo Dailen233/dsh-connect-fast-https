@@ -119,11 +119,31 @@ test('LOGFX-04 plugin redactValue closes V1.7.1 CLI native redaction gaps while 
   assert.equal(value.truncated, false)
 })
 
-test('LOGFX-05 FH-04A keeps logs commands blocked in production argv whitelist', () => {
-  for (const cmd of ['logs access', 'logs error', 'logs query']) {
+test('LOGFX-05 FH-04B allows only whitelisted logs access/error flags while blocking query, system, safe, and file flags', () => {
+  assert.deepEqual(
+    buildCliArgv('/usr/bin/fast-https', 'logs access', ['--since', '30m', '--limit', '51', '--status', '502']),
+    ['/usr/bin/fast-https', 'logs', 'access', '--since', '30m', '--limit', '51', '--status', '502', '--json'],
+  )
+  assert.deepEqual(
+    buildCliArgv('/usr/bin/fast-https', 'logs error', ['--since', '1h', '--limit', '21', '--domain', 'api.demo.test']),
+    ['/usr/bin/fast-https', 'logs', 'error', '--since', '1h', '--limit', '21', '--domain', 'api.demo.test', '--json'],
+  )
+  for (const cmd of ['logs query', 'logs system', 'logs safe']) {
     assert.throws(
       () => buildCliArgv('/usr/bin/fast-https', cmd, []),
       (error) => error instanceof CliError && error.code === 'COMMAND_NOT_ALLOWED',
+    )
+  }
+  for (const [cmd, badArgs] of [
+    ['logs access', ['--file', '/etc/passwd']],
+    ['logs access', ['--config', '/etc/fast-https/fast-https.json']],
+    ['logs access', ['--kind', 'system']],
+    ['logs access', ['--until', '5m']],
+    ['logs error', ['--status', '502']],
+  ]) {
+    assert.throws(
+      () => buildCliArgv('/usr/bin/fast-https', cmd, badArgs),
+      (error) => error instanceof CliError && error.code === 'INVALID_ARGUMENT',
     )
   }
 })

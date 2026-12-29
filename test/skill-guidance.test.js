@@ -50,7 +50,14 @@ test('SKILL-01 documented tool/action pairs match the registered read tools', ()
     assert.doesNotMatch(text, /CONFIG_VALIDATION_FAILED/)
   }
   assert.deepEqual(documented, registered)
-  assert.match(skill('logs'), /未注册.*fast_https_logs/)
+  const logsSkill = skill('logs')
+  assert.match(logsSkill, /fast_https_logs access/)
+  assert.match(logsSkill, /fast_https_logs error/)
+  assert.match(logsSkill, /不开放.*logs query/)
+  assert.match(logsSkill, /missing/)
+  assert.match(logsSkill, /empty/)
+  assert.match(logsSkill, /unknown/)
+  assert.match(logsSkill, /V1\.7\.1/)
 })
 
 test('SKILL-02 each query guide stops repeated calls on the same failed request', () => {
@@ -80,7 +87,10 @@ test('SKILL-04 discovery, service state, runtime version and logs have distinct 
   assert.match(overview, /cli_version/)
   assert.match(overview, /server_version/)
   assert.match(skill('service'), /stopped/)
-  assert.match(skill('diagnose'), /未注册.*fast_https_logs/)
+  const diagnose = skill('diagnose')
+  assert.doesNotMatch(diagnose, /未注册.*fast_https_logs/)
+  assert.match(diagnose, /fast_https_logs access/)
+  assert.match(diagnose, /fast_https_logs error/)
 })
 
 test('SKILL-05 stale_pid, conflict, restart/PID-delete prohibitions and scope limits without hardcoded lab values', () => {

@@ -59,6 +59,7 @@ test('mounting registers the read-only fast_https tools and disposes them', () =
   assert.deepEqual([...ctx.registered.keys()].sort(), [
     'fast_https_cert',
     'fast_https_config',
+    'fast_https_logs',
     'fast_https_runtime',
     'fast_https_server',
     'fast_https_service',

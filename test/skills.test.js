@@ -27,6 +27,7 @@ const EXPECTED_SKILLS = [
 const EXPECTED_TOOLS = [
   'fast_https_cert',
   'fast_https_config',
+  'fast_https_logs',
   'fast_https_runtime',
   'fast_https_server',
   'fast_https_service',
@@ -247,7 +248,7 @@ test('SKREG-03 unload cleans up all tools and skills and reload re-registers wit
   const config = Config({ servers: [] })
 
   apply(host.ctx, config)
-  assert.equal(host.tools.size, 6)
+  assert.equal(host.tools.size, 7)
   assert.equal((await host.listSkills()).length, 6)
 
   host.teardown()
@@ -257,7 +258,7 @@ test('SKREG-03 unload cleans up all tools and skills and reload re-registers wit
 
   // Reloading in the same host registry must succeed with zero duplicates.
   apply(host.ctx, config)
-  assert.equal(host.tools.size, 6)
+  assert.equal(host.tools.size, 7)
   assert.equal(host.providers.size, 1)
   assert.equal((await host.listSkills()).length, 6)
 
@@ -270,7 +271,7 @@ test('SKREG-04 runtime register() fallback registers and disposes all 6 skills c
   const host = createHostStub({ withSkills: true, providerMode: false })
   apply(host.ctx, Config({ servers: [] }))
 
-  assert.equal(host.tools.size, 6)
+  assert.equal(host.tools.size, 7)
   assert.deepEqual(
     (await host.listSkills()).map((s) => s.name).sort(),
     [...EXPECTED_SKILLS].sort(),
@@ -394,13 +395,13 @@ test('SKREG-07 real Cordis Context mounts, unloads, reloads and handles late ski
   // Reload plugin fork: both tools and skills must come back cleanly.
   const fork2 = root.plugin(pluginDef, Config({ servers: [] }))
   await new Promise((resolve) => setTimeout(resolve, 15))
-  assert.equal(registeredTools.size, 6)
+  assert.equal(registeredTools.size, 7)
   assert.equal(providers.size, 1)
 
-  // Disposing skills service tears down skill provider while keeping all 6 tools mounted.
+  // Disposing skills service tears down skill provider while keeping all 7 tools mounted.
   await skillsFork.dispose()
   await new Promise((resolve) => setTimeout(resolve, 15))
-  assert.equal(registeredTools.size, 6)
+  assert.equal(registeredTools.size, 7)
   assert.equal(providers.size, 0)
 
   await fork2.dispose()

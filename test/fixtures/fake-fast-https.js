@@ -59,6 +59,42 @@ export function fakeFastHttps(argv) {
   if (command === 'runtime status') {
     return envelope(true, { active_connections: 2, requests: 10, upstream: 'ok' }, null, null)
   }
+  if (command === 'logs access' || command.startsWith('logs access ')) {
+    return JSON.stringify({
+      ok: true,
+      command: 'logs.access',
+      request_id: null,
+      data: {
+        records: [{ time: '2026-12-29T22:30:00.000+08:00', kind: 'access', level: 'info', method: 'GET', path: '/api', host: 'example.com', status: 502 }],
+        source: { file: 'access.log', scanned_bytes: 512 },
+        time_range: { earliest_scanned: '2026-12-29T22:00:00.000+08:00' },
+        range_complete: true,
+        scan_truncated: false,
+        output_truncated: false,
+        truncated: false,
+        limit: 51,
+      },
+      warnings: [],
+    })
+  }
+  if (command === 'logs error' || command.startsWith('logs error ')) {
+    return JSON.stringify({
+      ok: true,
+      command: 'logs.error',
+      request_id: null,
+      data: {
+        records: [{ time: '2026-12-29T22:30:00.000+08:00', kind: 'error', level: 'error', host: 'example.com', message: 'bad gateway' }],
+        source: { file: 'error.log', scanned_bytes: 256 },
+        time_range: { earliest_scanned: '2026-12-29T22:00:00.000+08:00' },
+        range_complete: true,
+        scan_truncated: false,
+        output_truncated: false,
+        truncated: false,
+        limit: 51,
+      },
+      warnings: [],
+    })
+  }
   return envelope(false, null, 'COMMAND_NOT_ALLOWED', `fake CLI has no ${command}`)
 }
 
