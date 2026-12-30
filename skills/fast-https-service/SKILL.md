@@ -23,7 +23,7 @@ description: Fast-Https 指定服务器服务状态与运行指标只读查询�
 
 ## 推荐执行步骤
 
-1. 对每个选定目标调用一次 `fast_https_service status`。要求重新查询时不复用历史结果。不得为消除证据冲突而超出用户查询范围，用户仅要求 `service status` 时不得擅自增加 `fast_https_runtime status` 或其他查询。
+1. 对每个选定目标调用一次 `fast_https_service status`。要求重新查询时不复用历史结果。不得为消除证据冲突而超出用户查询范围，用户仅要求 `service status` 时不得擅自增加 `fast_https_runtime status`、`fast_https_logs` 或其他查询。
 2. 按目标列出状态、来源和实际探测的端口。保留时间的时区，明确区分本机和远端。
 3. 仅在用户需要运行时指标或已授权查看运行态时调用 `fast_https_runtime status`，另有版本或路径需求时使用 `fast_https_server info`。
 

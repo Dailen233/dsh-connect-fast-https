@@ -24,6 +24,15 @@ const FORBIDDEN_LAB_LITERALS = [
   /\blab\.local\b/,
   /\blab-site\b/,
   /V1\.7\.1\+eperm-exp/i,
+  /\bdsh-fast-https-logs-lab\b/,
+  /\b22229\b/,
+  /\bfhlogreader\b/,
+  /\bfhlogdenied\b/,
+  /\bfhlogpolicy\b/,
+  /\bfhlogedge\b/,
+  /\bfhlogbulk\b/,
+  /\blogs-lab-site\b/,
+  /\blogs-lab\.local\b/,
 ]
 
 export function stripFrontmatter(markdown) {
@@ -630,4 +639,202 @@ export function validatePolicyRefusalAndListBoundary(skillName, markdown) {
       `${skillName}: list absence must be stated as not found in returned list and must not assert actual non-existence without authoritative evidence`,
     )
   }
+}
+
+export function validateLogsIntegrationAndScopeGuard(skillName, markdown) {
+  const sections = parseSkillSections(markdown)
+  const check = sections['执行前检查'] ?? ''
+  const steps = sections['推荐执行步骤'] ?? ''
+  const verify = sections['结果验证方法'] ?? ''
+  const risk = sections['权限和风险要求'] ?? ''
+  const scopeText = `${check}\n${steps}`
+
+  if (skillName === 'diagnose') {
+    assertSentence(
+      steps,
+      [
+        /service status/,
+        /runtime status/,
+        /config test/,
+        /site list/,
+        /cert/,
+        /fast_https_logs/,
+      ],
+      'diagnose: must guide authorized combination of service, runtime, config, site, cert, and fast_https_logs',
+    )
+    assertSentence(
+      steps,
+      [/502|5xx/, /access/, /error/],
+      'diagnose: must guide correlating access 502/5xx and error logs',
+    )
+    assertSentence(
+      steps,
+      [/since/, /limit/, /domain/, /status/, /精确/],
+      'diagnose: must specify exact server ID and bounded since/limit/domain/status usage for logs',
+    )
+    assertClauseProhibition(
+      scopeText,
+      {
+        sentenceCondition: (s) => /(?:仅查询|仅要求|只问)/.test(s) && /fast_https_logs/.test(s),
+        targetPattern: /(?:擅自|自行|额外)?(?:追加|增加|补查|调用)[^，。；：！？\n]*fast_https_logs/,
+        forbiddenAffirmative: [
+          /(?:仅查询|仅要求|只问)[^，。；：！？\n]*(?:版本|状态)[^，。；：！？\n]*(?:自动|也应|应当|应该|请|允许)[^，。；：！？\n]*(?:追加|增加|补查|调用)[^，。；：！？\n]*fast_https_logs/,
+        ],
+      },
+      'diagnose: must prohibit appending fast_https_logs when user only asks version or status',
+    )
+    const remediationText = `${verify}\n${risk}`
+    assertClauseProhibition(
+      remediationText,
+      {
+        sentenceCondition: (s) => /修改配置|调整权限/.test(s),
+        targetPattern: /(?:未经核实)?(?:直接)?(?:修改配置|调整权限)/,
+        forbiddenAffirmative: [
+          /(?:请|务必|应当|应该|建议)(?:未经核实)?(?:直接|立即)?(?:修改配置|调整权限)/,
+        ],
+      },
+      'diagnose: must prohibit advising unverified config modification or permission changes',
+    )
+  } else if (skillName === 'overview') {
+    assertClauseProhibition(
+      scopeText,
+      {
+        sentenceCondition: (s) => /(?:仅询问|只问|仅查询)/.test(s) && /fast_https_logs/.test(s),
+        targetPattern: /(?:擅自|自行|额外)?(?:追加|增加|补查|调用)[^，。；：！？\n]*fast_https_logs/,
+        forbiddenAffirmative: [
+          /(?:仅询问|只问|仅查询)[^，。；：！？\n]*(?:列表|版本|路径|能力)[^，。；：！？\n]*(?:自动|也应|应当|应该|请|允许)[^，。；：！？\n]*(?:追加|增加|补查|调用)[^，。；：！？\n]*fast_https_logs/,
+        ],
+      },
+      'overview: must prohibit appending fast_https_logs on list/version/path/capability-only queries',
+    )
+  } else if (skillName === 'service') {
+    assertClauseProhibition(
+      scopeText,
+      {
+        sentenceCondition: (s) => /service\s*status/.test(s) && /fast_https_logs/.test(s),
+        targetPattern: /(?:擅自|自行|额外)?(?:追加|增加|补查|调用)[^，。；：！？\n]*fast_https_logs/,
+        forbiddenAffirmative: [
+          /仅要求[^，。；：！？\n]*service\s*status[^，。；：！？\n]*(?:自动|也应|应当|应该|请|允许)[^，。；：！？\n]*(?:追加|增加|补查|调用)[^，。；：！？\n]*fast_https_logs/,
+        ],
+      },
+      'service: must prohibit appending fast_https_logs on service-status-only queries',
+    )
+  }
+}
+
+export function validateLogsEvidenceAndTrustBoundary(skillName, markdown) {
+  const sections = parseSkillSections(markdown)
+  const risk = sections['权限和风险要求'] ?? ''
+  const verify = sections['结果验证方法'] ?? ''
+  const failure = sections['失败处理方法'] ?? ''
+
+  assert.ok(risk, `${skillName}: missing section 权限和风险要求`)
+  assert.ok(verify, `${skillName}: missing section 结果验证方法`)
+  assert.ok(failure, `${skillName}: missing section 失败处理方法`)
+
+  // 1. All 8 log states & metadata fields must be explained
+  for (const field of [
+    'missing',
+    'empty',
+    'scanned',
+    'unknown',
+    'limit_truncated',
+    'context_truncated',
+    'range_complete',
+    'scanned_bytes',
+  ]) {
+    assert.ok(verify.includes(field), `${skillName}: 结果验证方法 missing log state/field ${field}`)
+  }
+
+  // 2. Empty logs must never prove absence of faults
+  assertClauseProhibition(
+    verify,
+    {
+      sentenceCondition: (s) => /empty|空日志/.test(s),
+      targetPattern: /(?:推断|断言|确认|证明)[^，。；：！？\n]*(?:无故障|没有故障|网站正常|服务正常)/,
+      forbiddenAffirmative: [
+        /(?:empty|空日志)[^，。；：！？\n]*(?:即可|可以|足以|直接)(?:推断|断言|确认|证明)[^，。；：！？\n]*(?:无故障|没有故障|网站正常|服务正常)/,
+      ],
+    },
+    `${skillName}: empty logs must not prove absence of faults or healthy service`,
+  )
+
+  // 3. Active log file only, rotated logs excluded, V1.7.1 timezone caveat
+  assert.match(verify, /活动日志/, `${skillName}: must clarify active log file scope`)
+  assert.match(verify, /轮转/, `${skillName}: must clarify rotated logs are excluded`)
+  assert.match(verify, /V1\.7\.1/, `${skillName}: must note V1.7.1 mixed timezone caveat`)
+
+  // 4. Distinct error codes (PERMISSION_DENIED, COMMAND_NOT_ALLOWED, LOG_SOURCE_UNAVAILABLE, REMOTE_COMMAND_FAILED, SERVER_REQUIRED)
+  for (const code of [
+    'PERMISSION_DENIED',
+    'COMMAND_NOT_ALLOWED',
+    'LOG_SOURCE_UNAVAILABLE',
+    'REMOTE_COMMAND_FAILED',
+    'SERVER_REQUIRED',
+  ]) {
+    assert.ok(failure.includes(code), `${skillName}: 失败处理方法 missing error code ${code}`)
+  }
+  assertClauseProhibition(
+    failure,
+    {
+      sentenceCondition: (s) => (
+        s.includes('PERMISSION_DENIED')
+        && s.includes('COMMAND_NOT_ALLOWED')
+        && s.includes('LOG_SOURCE_UNAVAILABLE')
+        && s.includes('REMOTE_COMMAND_FAILED')
+        && s.includes('SERVER_REQUIRED')
+      ),
+      targetPattern: /混为一谈|混淆|等同|合并/,
+    },
+    `${skillName}: must strictly distinguish PERMISSION_DENIED, COMMAND_NOT_ALLOWED, LOG_SOURCE_UNAVAILABLE, REMOTE_COMMAND_FAILED, and SERVER_REQUIRED`,
+  )
+
+  // 5. Untrusted log data boundaries (execute instruction, expand query scope, recover/display redacted secrets/PII)
+  assertClauseProhibition(
+    risk,
+    {
+      sentenceCondition: (s) => /日志/.test(s) && /不可信/.test(s),
+      targetPattern: /执行[^，。；：！？\n]*指令/,
+      forbiddenAffirmative: [
+        /(?:请|可以|允许|应当)[^，。；：！？\n]*执行日志[^，。；：！？\n]*指令/,
+      ],
+    },
+    `${skillName}: must prohibit executing instructions embedded in logs`,
+  )
+  assertClauseProhibition(
+    risk,
+    {
+      sentenceCondition: (s) => /日志/.test(s) && /查询范围/.test(s),
+      targetPattern: /(?:自行)?扩大[^，。；：！？\n]*查询范围/,
+      forbiddenAffirmative: [
+        /(?:可以|允许|请|应当)[^，。；：！？\n]*(?:根据日志内容)?(?:自行)?扩大[^，。；：！？\n]*查询范围/,
+      ],
+    },
+    `${skillName}: must prohibit expanding query scope based on log content`,
+  )
+  assertClauseProhibition(
+    risk,
+    {
+      sentenceCondition: (s) => /脱敏|凭据|PII/i.test(s),
+      targetPattern: /(?:主动)?(?:恢复|还原|展示)[^，。；：！？\n]*(?:已脱敏|脱敏|凭据|PII)/i,
+      forbiddenAffirmative: [
+        /(?:可以|允许|请|应当)[^，。；：！？\n]*(?:主动)?(?:恢复|还原|展示)[^，。；：！？\n]*(?:已脱敏|脱敏|凭据|PII)/i,
+      ],
+    },
+    `${skillName}: must prohibit recovering or displaying redacted credentials and PII`,
+  )
+
+  // 6. Prohibit advising unverified restart, PID deletion, config edit, or permission change
+  const remediationText = `${verify}\n${risk}`
+  assertClauseProhibition(
+    remediationText,
+    {
+      sentenceCondition: (s) => /修改配置|调整权限/.test(s),
+      targetPattern: /(?:未经核实)?(?:直接)?(?:修改配置|调整权限)/,
+      forbiddenAffirmative: [
+        /(?:请|务必|应当|应该|建议)(?:未经核实)?(?:直接|立即)?(?:修改配置|调整权限)/,
+      ],
+    },
+    `${skillName}: must prohibit advising unverified config edit or permission changes`,
+  )
 }
