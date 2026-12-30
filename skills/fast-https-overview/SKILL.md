@@ -25,7 +25,7 @@ description: Fast-Https 只读目标确认与能力边界指引。用户询问�
 
 1. 只问列表时调用一次 `fast_https_server list`，不传 `server`，列出 `id`、`label`、`mode`、`operations` 后停止。列表不提供主机地址，也不证明连通。
 2. 只问版本用 `fast_https_server probe`。还需路径时用 `fast_https_server info`，已有所需数据时不额外探测。
-3. 用户只问能力时依据已注册工具与授权回答，不以实际执行来演示。
+3. 用户只问能力时依据已注册工具与授权回答，不以实际执行来演示。用户仅询问列表、版本、路径或能力时不得自行追加 `fast_https_logs` 或其他状态查询。
 
 ## 使用的工具
 
