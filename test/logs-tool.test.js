@@ -6,14 +6,31 @@
  */
 
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
 import { Config } from '../index.js'
 import { buildCliArgv } from '../lib/cli/argv.js'
 import { parseCliEnvelope } from '../lib/cli/envelope.js'
 import { CliError } from '../lib/cli/errors.js'
 import { ServerRegistry } from '../lib/service.js'
 import { ToolTargetError } from '../lib/tools.js'
+import {
+  createIsolatedWorkspace,
+  resolveRealLogsPermSkipReason,
+  resolveRealLogsSkipReason,
+} from './real-logs-cli-helper.js'
 import { extractRemoteArgv, mountPluginForTest } from './real-subprocess-helper.js'
 
 const SAMPLES = JSON.parse(
@@ -1405,4 +1422,226 @@ test('R02B-05 rejects explicit null/empty/non-string/mismatched command in log e
   const matched = await tool.execute({ action: 'access', server: 'local-lab' }, { signal })
   assert.equal(matched.success, false)
   assert.equal(matched.error.code, 'PERMISSION_DENIED')
+})
+
+// R04C-BOUNDARIES: limit=1/50/200 exact limit+1 behavior and tight maxReadBytes non-empty error
+test('R04C-BOUNDARIES verifies limit=1/50/200 limit+1 truncation and tight maxReadBytes never fakes empty logs', async () => {
+  const mkRecords = (n) => Array.from({ length: n }, (_, i) => ({
+    time: '2026-12-29T22:30:00.000+08:00',
+    kind: 'access',
+    method: 'GET',
+    path: `/b/${i}`,
+    status: 502,
+  }))
+  const seq = [
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope(mkRecords(2), { limit: 2, range_complete: true })) },
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope(mkRecords(51), { limit: 51, range_complete: true })) },
+    { exitCode: 0, stdout: JSON.stringify(makeAccessEnvelope(mkRecords(201), { limit: 201, range_complete: true })) },
+    { exitCode: 0, stdout: '{"ok":true,"command":"logs.access"', stdoutTruncated: true },
+  ]
+  const subprocess = createMockSubprocess((_entry, idx) => seq[idx])
+  const ctx = mountWithServers(LOCAL_ONLY, subprocess)
+  const tool = ctx.registered.get('fast_https_logs')
+  const signal = new AbortController().signal
+
+  for (const [idx, expected] of [1, 50, 200].entries()) {
+    const res = await tool.execute({ action: 'access', server: 'local-lab', limit: expected }, { signal })
+    assert.deepEqual(
+      subprocess.calls[idx].argv,
+      ['fast-https', 'logs', 'access', '--since', '30m', '--limit', String(expected + 1), '--json'],
+    )
+    assert.equal(res.success, true)
+    assert.equal(res.data.limit_truncated, true)
+    assert.equal(res.data.truncated, true)
+    assert.ok(res.data.returned_count <= expected)
+    const rendered = tool.output.render({ action: 'access', server: 'local-lab' }, res)[0].text
+    assert.ok(Buffer.byteLength(rendered, 'utf8') <= 32768)
+  }
+
+  const tightSub = createMockSubprocess(() => seq[3])
+  const tightCtx = mountWithServers(LOCAL_ONLY, tightSub, { maxReadBytes: 128 })
+  const tightTool = tightCtx.registered.get('fast_https_logs')
+  const trunc = await tightTool.execute({ action: 'access', server: 'local-lab' }, { signal })
+  assert.equal(tightSub.calls[0].maxReadBytes, 128)
+  assert.equal(trunc.success, false)
+  assert.equal(trunc.error.code, 'INVALID_ARGUMENT')
+  assert.equal(trunc.data, undefined)
+})
+
+// R04C-ROOT-SKIP: root (uid=0) explicitly skips REAL-LOG-04B instead of false PASS
+test('R04C-ROOT-SKIP skips REAL-LOG-04B under uid=0 without spawning CLI or reporting PASS', () => {
+  assert.match(
+    resolveRealLogsSkipReason({ enabled: false, cliPath: '/usr/bin/fast-https' }),
+    /FAST_HTTPS_REAL_CLI=1/,
+  )
+  assert.match(
+    resolveRealLogsSkipReason({ enabled: true, cliPath: '/missing/fast-https', existsFn: () => false }),
+    /BLOCKED/,
+  )
+  assert.equal(
+    resolveRealLogsSkipReason({ enabled: true, cliPath: '/usr/bin/fast-https', existsFn: () => true }),
+    false,
+  )
+
+  const rootReason = resolveRealLogsPermSkipReason({ baseSkipReason: false, uid: 0 })
+  assert.equal(typeof rootReason, 'string')
+  assert.match(rootReason, /root/i)
+  assert.match(rootReason, /chmod 000/)
+  assert.equal(resolveRealLogsPermSkipReason({ baseSkipReason: false, uid: 1000 }), false)
+  assert.equal(resolveRealLogsPermSkipReason({ baseSkipReason: 'BLOCKED: missing', uid: 0 }), 'BLOCKED: missing')
+
+  const tmpDir = mkdtempSync(join(tmpdir(), 'fh-root-skip-'))
+  try {
+    const stubCliPath = join(tmpDir, 'stub-cli.sh')
+    const callLogPath = join(tmpDir, 'calls.log')
+    const preloadPath = join(tmpDir, 'fake-root.mjs')
+    const escapedLog = callLogPath.replaceAll("'", "'\\''")
+    writeFileSync(
+      stubCliPath,
+      '#!/usr/bin/env bash\n' +
+      `printf '%s\\n' "$*" >> '${escapedLog}'\n` +
+      'printf \'{"ok":true}\\n\'\n',
+    )
+    chmodSync(stubCliPath, 0o700)
+    writeFileSync(preloadPath, 'process.getuid = () => 0;\n')
+
+    const realLogsTestPath = fileURLToPath(new URL('./real-logs-cli.integration.test.js', import.meta.url))
+    const childEnv = {
+      ...process.env,
+      FAST_HTTPS_REAL_CLI: '1',
+      FAST_HTTPS_CLI_PATH: stubCliPath,
+    }
+    delete childEnv.NODE_TEST_CONTEXT
+    const run = spawnSync(
+      process.execPath,
+      [
+        '--import', preloadPath,
+        '--test',
+        '--test-reporter=tap',
+        '--test-name-pattern=REAL-LOG-04B',
+        realLogsTestPath,
+      ],
+      {
+        env: childEnv,
+        encoding: 'utf8',
+      },
+    )
+    assert.equal(run.status, 0, `unexpected exit ${run.status}: ${run.stderr}`)
+    assert.match(run.stdout, /# tests 1\b/)
+    assert.match(run.stdout, /# pass 0\b/)
+    assert.match(run.stdout, /# fail 0\b/)
+    assert.match(run.stdout, /# skipped 1\b/)
+    assert.match(run.stdout, /chmod 000/)
+    assert.equal(existsSync(callLogPath), false)
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true })
+  }
+  assert.equal(existsSync(tmpDir), false)
+})
+
+// R04C-WRAPPER-DENY: default-deny test wrapper blocks disallowed commands, flags, and bad configs
+test('R04C-WRAPPER-DENY allows only minimal logs/version whitelist and denies everything else without launching CLI', () => {
+  const stubDir = mkdtempSync(join(tmpdir(), 'fh-stub-cli-'))
+  const ws = createIsolatedWorkspace({ cliPath: join(stubDir, 'stub-cli.sh') })
+  try {
+    const stubCliPath = join(stubDir, 'stub-cli.sh')
+    const callLogPath = join(stubDir, 'calls.log')
+    const externalCfgPath = join(stubDir, 'external-fast-https.json')
+    const escapedLog = callLogPath.replaceAll("'", "'\\''")
+    writeFileSync(
+      stubCliPath,
+      '#!/usr/bin/env bash\n' +
+      `printf '%s\\n' "$*" >> '${escapedLog}'\n` +
+      'printf \'{"ok":true}\\n\'\n',
+    )
+    chmodSync(stubCliPath, 0o700)
+
+    const lab = ws.makeLab('deny-check')
+    const readCalls = () => (
+      existsSync(callLogPath)
+        ? readFileSync(callLogPath, 'utf8').trimEnd().split('\n').filter(Boolean)
+        : []
+    )
+    const runWrapper = (args) => spawnSync(lab.wrapperPath, args, { encoding: 'utf8' })
+
+    const allowedCases = [
+      {
+        args: ['service', 'version', '--json'],
+        expectedCall: 'service version --json',
+      },
+      {
+        args: ['logs', 'access', '--since', '30m', '--limit', '51', '--json'],
+        expectedCall: `logs access --config ${lab.cfgPath} --since 30m --limit 51 --json`,
+      },
+      {
+        args: ['logs', 'access', '--since', '1h', '--limit', '10', '--domain', 'api.demo.test', '--status', '502', '--json'],
+        expectedCall: `logs access --config ${lab.cfgPath} --since 1h --limit 10 --domain api.demo.test --status 502 --json`,
+      },
+      {
+        args: ['logs', 'error', '--since', '30m', '--limit', '21', '--domain', 'api.demo.test', '--json'],
+        expectedCall: `logs error --config ${lab.cfgPath} --since 30m --limit 21 --domain api.demo.test --json`,
+      },
+    ]
+
+    for (const tc of allowedCases) {
+      const r = runWrapper(tc.args)
+      assert.equal(r.status, 0, `expected allowed for ${tc.args.join(' ')}, stderr=${r.stderr}`)
+      assert.equal(r.stdout.trim(), '{"ok":true}')
+      assert.equal(r.stderr, '')
+    }
+    assert.deepEqual(readCalls(), allowedCases.map((tc) => tc.expectedCall))
+
+    const deniedCases = [
+      ['logs', 'query', '--kind', 'access', '--json'],
+      ['logs', 'system', '--json'],
+      ['logs', 'safe', '--json'],
+      ['logs', 'access', '--config', '/etc/fast-https/fast-https.json', '--json'],
+      ['logs', 'access', '--config=/etc/fast-https/fast-https.json', '--json'],
+      ['logs', 'access', '--file', '/etc/passwd', '--json'],
+      ['logs', 'access', '--file=/etc/passwd', '--json'],
+      ['logs', 'access', '--kind', 'access', '--json'],
+      ['logs', 'access', '--kind=access', '--json'],
+      ['logs', 'error', '--status', '502', '--json'],
+      ['logs', 'access', '--since', 'SYNTH_WRAP_SECRET', '--unknown-flag', 'x', '--json'],
+      ['logs', 'access', '--since', '30m'],
+      ['logs', 'access', '--since', '30m', '--since', '1h', '--json'],
+      ['service', 'version', '--json', '--extra'],
+      ['service', 'status', '--json'],
+      ['service', 'restart', '--json'],
+      ['config', 'show', '--json'],
+      [],
+    ]
+
+    for (const args of deniedCases) {
+      const r = runWrapper(args)
+      assert.equal(r.status, 64, `expected exit 64 for ${args.join(' ')}`)
+      assert.equal(r.stdout, '')
+      assert.equal(r.stderr, 'FH_TEST_WRAPPER_DENIED\n')
+      assert.equal(r.stderr.includes('SYNTH_WRAP_SECRET'), false)
+    }
+    assert.equal(readCalls().length, allowedCases.length)
+
+    // Invalid, tampered, empty, missing, and symlinked temp config files must all deny before CLI launch
+    writeFileSync(externalCfgPath, JSON.stringify({ log_root: lab.logDir }, null, 2))
+    const badCfgMutations = [
+      () => writeFileSync(lab.cfgPath, '{broken'),
+      () => writeFileSync(lab.cfgPath, JSON.stringify({ log_root: '/var/log/fast-https' })),
+      () => writeFileSync(lab.cfgPath, ''),
+      () => rmSync(lab.cfgPath, { force: true }),
+      () => symlinkSync(externalCfgPath, lab.cfgPath),
+    ]
+    for (const mutate of badCfgMutations) {
+      mutate()
+      const r = runWrapper(['logs', 'access', '--json'])
+      assert.equal(r.status, 64)
+      assert.equal(r.stdout, '')
+      assert.equal(r.stderr, 'FH_TEST_WRAPPER_DENIED\n')
+      assert.equal(readCalls().length, allowedCases.length)
+    }
+  } finally {
+    ws.dispose()
+    rmSync(stubDir, { recursive: true, force: true })
+  }
+  assert.equal(existsSync(ws.tempRoot), false)
+  assert.equal(existsSync(stubDir), false)
 })
