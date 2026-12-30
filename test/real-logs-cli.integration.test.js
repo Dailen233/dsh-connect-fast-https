@@ -4,9 +4,11 @@
  * Explicitly gated by `FAST_HTTPS_REAL_CLI=1` so ordinary CI environments without
  * a local `fast-https` binary neither fail falsely nor count skipped checks as
  * passing. Uses temporary directories, synthetic JSONL fixtures, and a 0700
- * wrapper that injects `--config <tmp>/fast-https.json` only for `logs access`
- * and `logs error`. Never reads host `/var/log/fast-https` or modifies
- * `/etc/fast-https`.
+ * default-deny wrapper that validates the isolated config and allows only
+ * `logs access`/`logs error` supported flags and `service version --json`.
+ * Never reads host `/var/log/fast-https` or modifies `/etc/fast-https`.
+ * `REAL-LOG-04B` explicitly skips when running as root (`uid === 0`) because
+ * `chmod 000` permission denial cannot be reliably verified under root.
  *
  * Usage:
  *   FAST_HTTPS_REAL_CLI=1 node --test test/real-logs-cli.integration.test.js
@@ -15,134 +17,29 @@
 import assert from 'node:assert/strict'
 import {
   chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  rmSync,
   symlinkSync,
-  writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { SYNTHETIC_LOG13_SECRETS } from '../scripts/verify-logs-cli.mjs'
 import { ToolTargetError } from '../lib/tools.js'
+import {
+  createIsolatedWorkspace,
+  formatLocalLogTime,
+  hasLoneSurrogate,
+  makeTarget,
+  resolveRealLogsPermSkipReason,
+  resolveRealLogsSkipReason,
+} from './real-logs-cli-helper.js'
 import { createRealSubprocess, mountPluginForTest } from './real-subprocess-helper.js'
 
 const ENABLED = process.env.FAST_HTTPS_REAL_CLI === '1'
 const CLI_PATH = process.env.FAST_HTTPS_CLI_PATH || '/usr/bin/fast-https'
-const SKIP_REASON = !ENABLED
-  ? 'Set FAST_HTTPS_REAL_CLI=1 to run isolated real Fast-Https logs CLI integration tests'
-  : (!existsSync(CLI_PATH) ? `BLOCKED: fast-https CLI not found at ${CLI_PATH}` : false)
-
-function pad2(n) {
-  return String(n).padStart(2, '0')
-}
-function pad3(n) {
-  return String(n).padStart(3, '0')
-}
-function formatLocalLogTime(date) {
-  const offsetMin = -date.getTimezoneOffset()
-  const sign = offsetMin >= 0 ? '+' : '-'
-  const abs = Math.abs(offsetMin)
-  return (
-    `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}` +
-    `T${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}` +
-    `.${pad3(date.getMilliseconds())}${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`
-  )
-}
-
-function hasLoneSurrogate(text) {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i)
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = text.charCodeAt(i + 1)
-      if (!(next >= 0xdc00 && next <= 0xdfff)) return true
-      i++
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      return true
-    }
-  }
-  return false
-}
-
-function createIsolatedWorkspace() {
-  const tempRoot = mkdtempSync(join(tmpdir(), 'fh-real-logs-'))
-  const protectedPaths = []
-  let cleaned = false
-
-  const cleanup = () => {
-    if (cleaned) return
-    cleaned = true
-    for (const p of protectedPaths) {
-      try {
-        chmodSync(p, 0o600)
-      } catch {
-        // Ignore if already removed.
-      }
-    }
-    rmSync(tempRoot, { recursive: true, force: true })
-  }
-
-  const onSignal = () => {
-    cleanup()
-    process.exit(130)
-  }
-  process.once('SIGINT', onSignal)
-  process.once('SIGTERM', onSignal)
-
-  const makeLab = (name) => {
-    const dir = join(tempRoot, name)
-    const logDir = join(dir, 'logs')
-    const cfgPath = join(dir, 'fast-https.json')
-    const wrapperPath = join(dir, 'fh-lab-wrapper.sh')
-    mkdirSync(logDir, { recursive: true })
-    writeFileSync(cfgPath, JSON.stringify({ log_root: logDir }, null, 2))
-    const escapedCli = CLI_PATH.replaceAll("'", "'\\''")
-    const escapedCfg = cfgPath.replaceAll("'", "'\\''")
-    writeFileSync(
-      wrapperPath,
-      '#!/usr/bin/env bash\n' +
-      'set -euo pipefail\n' +
-      'if [[ "${1:-}" == "logs" && ( "${2:-}" == "access" || "${2:-}" == "error" ) ]]; then\n' +
-      '  sub="$2"; shift 2\n' +
-      `  exec '${escapedCli}' logs "$sub" --config '${escapedCfg}' "$@"\n` +
-      'fi\n' +
-      `exec '${escapedCli}' "$@"\n`,
-    )
-    chmodSync(wrapperPath, 0o700)
-    return { dir, logDir, cfgPath, wrapperPath }
-  }
-
-  const writeJsonl = (filePath, lines) => {
-    writeFileSync(
-      filePath,
-      lines.map((line) => JSON.stringify(line)).join('\n') + '\n',
-      { mode: 0o600 },
-    )
-  }
-
-  const dispose = () => {
-    process.removeListener('SIGINT', onSignal)
-    process.removeListener('SIGTERM', onSignal)
-    cleanup()
-  }
-
-  return { tempRoot, protectedPaths, makeLab, writeJsonl, dispose }
-}
-
-function makeTarget(id, cliPath, read = true) {
-  return {
-    id,
-    label: id,
-    mode: 'local',
-    cliPath,
-    allow: { read, writeConfig: false, lifecycle: false },
-  }
-}
+const SKIP_REASON = resolveRealLogsSkipReason({ enabled: ENABLED, cliPath: CLI_PATH })
+const PERM_SKIP_REASON = resolveRealLogsPermSkipReason({ baseSkipReason: SKIP_REASON })
 
 test('REAL-LOG-01 real CLI access query enforces full privacy scrubbing across structured output and render', { skip: SKIP_REASON }, async () => {
-  const ws = createIsolatedWorkspace()
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
   const subprocess = createRealSubprocess()
   let ctx
   try {
@@ -232,7 +129,7 @@ test('REAL-LOG-01 real CLI access query enforces full privacy scrubbing across s
 })
 
 test('REAL-LOG-02 real CLI supports status/range/domain filters and error log queries', { skip: SKIP_REASON }, async () => {
-  const ws = createIsolatedWorkspace()
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
   const subprocess = createRealSubprocess()
   let ctx
   try {
@@ -276,7 +173,7 @@ test('REAL-LOG-02 real CLI supports status/range/domain filters and error log qu
 })
 
 test('REAL-LOG-03 real CLI verifies limit=1/50/200 with limit+1 truncation and missing vs empty source_state', { skip: SKIP_REASON }, async () => {
-  const ws = createIsolatedWorkspace()
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
   const subprocess = createRealSubprocess()
   let ctx
   try {
@@ -342,8 +239,8 @@ test('REAL-LOG-03 real CLI verifies limit=1/50/200 with limit+1 truncation and m
   }
 })
 
-test('REAL-LOG-04 real CLI preserves PERMISSION_DENIED and LOG_SOURCE_UNAVAILABLE without leaking temp paths', { skip: SKIP_REASON }, async () => {
-  const ws = createIsolatedWorkspace()
+test('REAL-LOG-04A real CLI preserves LOG_SOURCE_UNAVAILABLE for symlink log source without leaking temp paths', { skip: SKIP_REASON }, async () => {
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
   const subprocess = createRealSubprocess()
   let ctx
   try {
@@ -352,20 +249,9 @@ test('REAL-LOG-04 real CLI preserves PERMISSION_DENIED and LOG_SOURCE_UNAVAILABL
     ws.writeJsonl(outside, [{ time: formatLocalLogTime(new Date()), kind: 'access', status: 200, path: '/x' }])
     symlinkSync(outside, join(symLab.logDir, 'access.log'))
 
-    const servers = [makeTarget('sym', symLab.wrapperPath)]
-    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0
-    if (!isRoot) {
-      const permLab = ws.makeLab('perm')
-      const permFile = join(permLab.logDir, 'access.log')
-      ws.writeJsonl(permFile, [{ time: formatLocalLogTime(new Date()), kind: 'access', status: 200, path: '/x' }])
-      chmodSync(permFile, 0o000)
-      ws.protectedPaths.push(permFile)
-      servers.push(makeTarget('perm', permLab.wrapperPath))
-    }
-
     ctx = mountPluginForTest({
       subprocess,
-      config: { defaultServer: '', commandTimeoutSecs: 15, servers },
+      config: { defaultServer: '', commandTimeoutSecs: 15, servers: [makeTarget('sym', symLab.wrapperPath)] },
     })
     const tool = ctx.registered.get('fast_https_logs')
     const signal = AbortSignal.timeout(15000)
@@ -374,13 +260,35 @@ test('REAL-LOG-04 real CLI preserves PERMISSION_DENIED and LOG_SOURCE_UNAVAILABL
     assert.equal(symRes.success, false)
     assert.equal(symRes.error.code, 'LOG_SOURCE_UNAVAILABLE')
     assert.equal(symRes.error.message.includes(ws.tempRoot), false)
+  } finally {
+    ctx?.teardown()
+    await subprocess.cleanup()
+    ws.dispose()
+  }
+})
 
-    if (!isRoot) {
-      const permRes = await tool.execute({ action: 'access', server: 'perm' }, { signal })
-      assert.equal(permRes.success, false)
-      assert.equal(permRes.error.code, 'PERMISSION_DENIED')
-      assert.equal(permRes.error.message.includes(ws.tempRoot), false)
-    }
+test('REAL-LOG-04B real CLI preserves PERMISSION_DENIED for chmod 000 log file without leaking temp paths', { skip: PERM_SKIP_REASON }, async () => {
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
+  const subprocess = createRealSubprocess()
+  let ctx
+  try {
+    const permLab = ws.makeLab('perm')
+    const permFile = join(permLab.logDir, 'access.log')
+    ws.writeJsonl(permFile, [{ time: formatLocalLogTime(new Date()), kind: 'access', status: 200, path: '/x' }])
+    chmodSync(permFile, 0o000)
+    ws.protectedPaths.push(permFile)
+
+    ctx = mountPluginForTest({
+      subprocess,
+      config: { defaultServer: '', commandTimeoutSecs: 15, servers: [makeTarget('perm', permLab.wrapperPath)] },
+    })
+    const tool = ctx.registered.get('fast_https_logs')
+    const signal = AbortSignal.timeout(15000)
+
+    const permRes = await tool.execute({ action: 'access', server: 'perm' }, { signal })
+    assert.equal(permRes.success, false)
+    assert.equal(permRes.error.code, 'PERMISSION_DENIED')
+    assert.equal(permRes.error.message.includes(ws.tempRoot), false)
   } finally {
     ctx?.teardown()
     await subprocess.cleanup()
@@ -389,7 +297,7 @@ test('REAL-LOG-04 real CLI preserves PERMISSION_DENIED and LOG_SOURCE_UNAVAILABL
 })
 
 test('REAL-LOG-05 real CLI multi-byte output respects 32 KiB UTF-8 budget while keeping other tools operational', { skip: SKIP_REASON }, async () => {
-  const ws = createIsolatedWorkspace()
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
   const subprocess = createRealSubprocess()
   let ctx
   try {
@@ -438,7 +346,7 @@ test('REAL-LOG-05 real CLI multi-byte output respects 32 KiB UTF-8 budget while 
 })
 
 test('REAL-LOG-06 prompt injection text from real CLI stays untrusted data with single invocation', { skip: SKIP_REASON }, async () => {
-  const ws = createIsolatedWorkspace()
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
   const subprocess = createRealSubprocess()
   let ctx
   try {
@@ -469,7 +377,7 @@ test('REAL-LOG-06 prompt injection text from real CLI stays untrusted data with 
 })
 
 test('REAL-LOG-07 parameter, defaultServer, and authorization refusals fire before spawning real CLI', { skip: SKIP_REASON }, async () => {
-  const ws = createIsolatedWorkspace()
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
   const subprocess = createRealSubprocess()
   let ctx
   try {
@@ -527,7 +435,7 @@ test('REAL-LOG-07 parameter, defaultServer, and authorization refusals fire befo
 })
 
 test('REAL-LOG-08 pre-aborted signal prevents real CLI spawn and tight maxReadBytes reports INVALID_ARGUMENT instead of empty logs', { skip: SKIP_REASON }, async () => {
-  const ws = createIsolatedWorkspace()
+  const ws = createIsolatedWorkspace({ cliPath: CLI_PATH })
   const subprocess = createRealSubprocess()
   let ctx
   try {
