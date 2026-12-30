@@ -1,0 +1,160 @@
+/**
+ * Common buttons, selectors, search input, segmented control, and key-value lists.
+ */
+
+import type { ButtonHTMLAttributes, ReactNode } from 'react'
+import { Icon, type IconName } from './Icons'
+
+export type ButtonVariant = 'default' | 'primary' | 'link' | 'icon' | 'ghost'
+
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  variant?: ButtonVariant
+  icon?: IconName
+  mini?: boolean
+  children?: ReactNode
+}
+
+export function Button({
+  variant = 'default',
+  icon,
+  mini = false,
+  className,
+  type = 'button',
+  children,
+  ...rest
+}: ButtonProps) {
+  const classes = ['fh-wb-btn']
+  if (variant !== 'default') classes.push(`fh-wb-btn-${variant}`)
+  if (mini) classes.push('fh-wb-btn-mini')
+  if (className) classes.push(className)
+
+  return (
+    <button type={type} className={classes.join(' ')} {...rest}>
+      {icon ? <Icon name={icon} /> : null}
+      {children}
+    </button>
+  )
+}
+
+export interface SelectOption<T extends string | number> {
+  value: T
+  label: string
+}
+
+export function SelectField<T extends string | number>({
+  label,
+  value,
+  options,
+  onChange,
+  plain = false,
+}: {
+  label: string
+  value: T
+  options: readonly SelectOption<T>[]
+  onChange: (value: string) => void
+  plain?: boolean
+}) {
+  return (
+    <select
+      aria-label={label}
+      className={plain ? 'fh-wb-select fh-wb-select-plain' : 'fh-wb-select'}
+      value={String(value)}
+      onChange={(event) => onChange(event.target.value)}
+    >
+      {options.map((option) => (
+        <option key={String(option.value)} value={String(option.value)}>
+          {option.label}
+        </option>
+      ))}
+    </select>
+  )
+}
+
+export function SearchInput({
+  label,
+  placeholder,
+  value,
+  onChange,
+}: {
+  label: string
+  placeholder: string
+  value: string
+  onChange: (value: string) => void
+}) {
+  return (
+    <label className="fh-wb-search">
+      <Icon name="search" />
+      <input
+        type="search"
+        aria-label={label}
+        placeholder={placeholder}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
+  )
+}
+
+export function SegmentedControl<T extends string | number>({
+  value,
+  options,
+  onChange,
+  ariaLabel,
+}: {
+  value: T
+  options: readonly { value: T; label: string }[]
+  onChange: (value: T) => void
+  ariaLabel?: string
+}) {
+  return (
+    <div className="fh-wb-segmented" role="group" aria-label={ariaLabel}>
+      {options.map((option) => {
+        const active = option.value === value
+        return (
+          <button
+            key={String(option.value)}
+            type="button"
+            className="fh-wb-segmented-btn"
+            data-active={active ? 'true' : undefined}
+            aria-pressed={active}
+            onClick={() => onChange(option.value)}
+          >
+            {option.label}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+export function KeyValueList({
+  items,
+}: {
+  items: readonly { key: string; value: ReactNode }[]
+}) {
+  return (
+    <div className="fh-wb-kv-list">
+      {items.map((item) => (
+        <div className="fh-wb-kv-row" key={item.key}>
+          <span className="fh-wb-kv-key">{item.key}</span>
+          <div className="fh-wb-kv-val">{item.value}</div>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+export function DetailList({
+  items,
+}: {
+  items: readonly { label: string; value: ReactNode }[]
+}) {
+  return (
+    <dl className="fh-wb-details">
+      {items.flatMap((item) => [
+        <dt key={`${item.label}-dt`}>{item.label}</dt>,
+        <dd key={`${item.label}-dd`}>{item.value}</dd>,
+      ])}
+    </dl>
+  )
+}
