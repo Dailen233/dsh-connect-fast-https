@@ -735,3 +735,178 @@ test('LOGS-HARNESS-13 scopes /etc/fast-https audit strictly per tool contract wh
     fx.dispose()
   }
 })
+
+test('LOGS-HARNESS-14 rejects unexpected /etc/fast-https fields, unrelated config paths, empty sites, and extra render block leaks', async () => {
+  const fx = createSyntheticFixtureDir()
+  try {
+    const cfg = await loadRealSshLogsConfig(fx.env, { homeDir: fx.fakeHome })
+
+    // 1. GPT mutation 1: unexpected field in config validate data carrying /etc/fast-https
+    await assert.rejects(
+      () => runScenarioWithMock(cfg, 'SSH-LOG-12', (info) => {
+        const base = defaultSyntheticHandler(info)
+        if (`${info.remoteArgv[1]} ${info.remoteArgv[2]}` === 'config validate') {
+          const obj = JSON.parse(base.stdout)
+          obj.data.diagnostic = '/etc/fast-https/unexpected.json'
+          return { ...base, stdout: JSON.stringify(obj) }
+        }
+        return base
+      }),
+      'must reject config validate data.diagnostic carrying /etc/fast-https/unexpected.json',
+    )
+
+    // 2. GPT mutation 2: config validate data.file changed to unrelated path
+    await assert.rejects(
+      () => runScenarioWithMock(cfg, 'SSH-LOG-12', (info) => {
+        const base = defaultSyntheticHandler(info)
+        if (`${info.remoteArgv[1]} ${info.remoteArgv[2]}` === 'config validate') {
+          const obj = JSON.parse(base.stdout)
+          obj.data.file = '/tmp/unrelated.json'
+          return { ...base, stdout: JSON.stringify(obj) }
+        }
+        return base
+      }),
+      'must reject config validate data.file=/tmp/unrelated.json',
+    )
+
+    // 3. GPT mutation 3: site list data.sites changed to empty array
+    await assert.rejects(
+      () => runScenarioWithMock(cfg, 'SSH-LOG-12', (info) => {
+        const base = defaultSyntheticHandler(info)
+        if (`${info.remoteArgv[1]} ${info.remoteArgv[2]}` === 'site list') {
+          const obj = JSON.parse(base.stdout)
+          obj.data.sites = []
+          return { ...base, stdout: JSON.stringify(obj) }
+        }
+        return base
+      }),
+      'must reject empty site list data.sites=[]',
+    )
+
+    // 4. Extra boundary: site list include_dirs points outside lab contract
+    await assert.rejects(
+      () => runScenarioWithMock(cfg, 'SSH-LOG-12', (info) => {
+        const base = defaultSyntheticHandler(info)
+        if (`${info.remoteArgv[1]} ${info.remoteArgv[2]}` === 'site list') {
+          const obj = JSON.parse(base.stdout)
+          obj.data.include_dirs = ['/tmp/unrelated']
+          return { ...base, stdout: JSON.stringify(obj) }
+        }
+        return base
+      }),
+      'must reject unexpected include_dirs',
+    )
+
+    // 5. Extra boundary: site list missing expected logs-lab-site
+    await assert.rejects(
+      () => runScenarioWithMock(cfg, 'SSH-LOG-12', (info) => {
+        const base = defaultSyntheticHandler(info)
+        if (`${info.remoteArgv[1]} ${info.remoteArgv[2]}` === 'site list') {
+          const obj = JSON.parse(base.stdout)
+          obj.data.sites = [{
+            name: 'other-site',
+            enabled: true,
+            file: '/etc/fast-https/conf.d/other-site.json',
+            listen: '18089',
+            server_name: 'other.local',
+          }]
+          return { ...base, stdout: JSON.stringify(obj) }
+        }
+        return base
+      }),
+      'must reject site list missing logs-lab-site',
+    )
+
+    // 6. Extra boundary: nested extra field carrying /etc/fast-https path
+    await assert.rejects(
+      () => runScenarioWithMock(cfg, 'SSH-LOG-12', (info) => {
+        const base = defaultSyntheticHandler(info)
+        if (`${info.remoteArgv[1]} ${info.remoteArgv[2]}` === 'site list') {
+          const obj = JSON.parse(base.stdout)
+          obj.data.extra = { leaked: '/etc/fast-https/conf.d/evil.json' }
+          return { ...base, stdout: JSON.stringify(obj) }
+        }
+        return base
+      }),
+      'must reject nested extra field carrying /etc/fast-https path',
+    )
+
+    // 7. Extra boundary: secondary render block carries unexpected /etc/fast-https path
+    {
+      const plan = buildLogsScenarioPlan(cfg, 'SSH-LOG-12')
+      const subprocess = makeSyntheticSubprocess(defaultSyntheticHandler, createLogsPreSpawnGuard(plan))
+      const ctx = mountPluginForTest({
+        subprocess,
+        config: {
+          defaultServer: '',
+          commandTimeoutSecs: cfg.commandTimeoutSecs,
+          servers: buildLogsLabServers(cfg),
+        },
+      })
+      const realConfigTool = ctx.registered.get('fast_https_config')
+      ctx.registered.set('fast_https_config', {
+        ...realConfigTool,
+        output: {
+          ...realConfigTool.output,
+          render(args, res) {
+            return [
+              ...realConfigTool.output.render(args, res),
+              { type: 'text', text: 'extra /etc/fast-https/unexpected.json' },
+            ]
+          },
+        },
+      })
+      try {
+        await assert.rejects(
+          () => plan.run({ cfg, ctx, subprocess, signal: AbortSignal.timeout(10000) }),
+          'must reject secondary render block carrying unexpected /etc/fast-https path',
+        )
+      } finally {
+        ctx.teardown()
+      }
+    }
+
+    // 8. Audit must never mutate original tool return values
+    {
+      const plan = buildLogsScenarioPlan(cfg, 'SSH-LOG-12')
+      const subprocess = makeSyntheticSubprocess(defaultSyntheticHandler, createLogsPreSpawnGuard(plan))
+      const ctx = mountPluginForTest({
+        subprocess,
+        config: {
+          defaultServer: '',
+          commandTimeoutSecs: cfg.commandTimeoutSecs,
+          servers: buildLogsLabServers(cfg),
+        },
+      })
+      let observedConfigFile = null
+      let observedSiteFile = null
+      const realConfigTool = ctx.registered.get('fast_https_config')
+      const realSiteTool = ctx.registered.get('fast_https_site')
+      ctx.registered.set('fast_https_config', {
+        ...realConfigTool,
+        async execute(args, meta) {
+          const res = await realConfigTool.execute(args, meta)
+          observedConfigFile = res
+          return res
+        },
+      })
+      ctx.registered.set('fast_https_site', {
+        ...realSiteTool,
+        async execute(args, meta) {
+          const res = await realSiteTool.execute(args, meta)
+          observedSiteFile = res
+          return res
+        },
+      })
+      try {
+        await plan.run({ cfg, ctx, subprocess, signal: AbortSignal.timeout(10000) })
+        assert.equal(observedConfigFile?.data?.file, '/etc/fast-https/fast-https.json')
+        assert.equal(observedSiteFile?.data?.sites?.[0]?.file, '/etc/fast-https/conf.d/logs-lab-site.json')
+      } finally {
+        ctx.teardown()
+      }
+    }
+  } finally {
+    fx.dispose()
+  }
+})

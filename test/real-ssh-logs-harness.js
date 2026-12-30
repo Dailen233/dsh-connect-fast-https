@@ -106,6 +106,15 @@ export const SSH_LOG_CONFIG_CONTRACT_FORBIDDEN_PATHS = Object.freeze([
   'FAST_HTTPS_SSH_POLICY_DENIED',
 ])
 
+// Dedicated isolated logs-lab contract paths (test harness only).
+export const SSH_LOG_LAB_EXPECTED_CONFIG_FILE = '/etc/fast-https/fast-https.json'
+export const SSH_LOG_LAB_EXPECTED_INCLUDE_DIR = '/etc/fast-https/conf.d'
+export const SSH_LOG_LAB_EXPECTED_SITE_NAME = 'logs-lab-site'
+export const SSH_LOG_LAB_EXPECTED_SITE_FILE = '/etc/fast-https/conf.d/logs-lab-site.json'
+const LAB_SITE_FILE_RE = /^\/etc\/fast-https\/conf\.d\/[A-Za-z0-9._-]+\.json$/
+const ETC_FAST_HTTPS_TOKEN_RE = /\/etc\/fast-https[^\s"'`,;)\]}<>]*/g
+const VERIFIED_CONFIG_PATH_PLACEHOLDER = '[verified-official-config-path]'
+
 export const DEFAULT_LOG_USERS = Object.freeze({
   reader: 'fhlogreader',
   denied: 'fhlogdenied',
@@ -514,6 +523,106 @@ export function assertSingleSshLogExecution(env, targetCfg, startSpawn, startRec
   return record
 }
 
+function cloneWithScopedPathMask(value, matcher, label, pathSegments = [], seen = new WeakMap()) {
+  if (typeof value === 'string') {
+    return matcher(pathSegments, value) ? VERIFIED_CONFIG_PATH_PLACEHOLDER : value
+  }
+  if (value === null || typeof value !== 'object') {
+    return value
+  }
+  if (seen.has(value)) {
+    return seen.get(value)
+  }
+  if (Array.isArray(value)) {
+    const lengthDesc = Object.getOwnPropertyDescriptor(value, 'length')
+    safeAssert(
+      lengthDesc !== undefined
+        && !('get' in lengthDesc && typeof lengthDesc.get === 'function')
+        && typeof lengthDesc.value === 'number'
+        && Number.isInteger(lengthDesc.value)
+        && lengthDesc.value >= 0,
+      `${label} array could not be safely cloned for field-level audit`,
+    )
+    const out = []
+    seen.set(value, out)
+    for (let i = 0; i < lengthDesc.value; i += 1) {
+      const desc = Object.getOwnPropertyDescriptor(value, i)
+      if (!desc) continue
+      safeAssert(
+        !('get' in desc && typeof desc.get === 'function'),
+        `${label} array element #${i} must be a data property for field-level audit`,
+      )
+      out[i] = cloneWithScopedPathMask(desc.value, matcher, label, [...pathSegments, i], seen)
+    }
+    return out
+  }
+  const out = {}
+  seen.set(value, out)
+  for (const key of Object.keys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key)
+    if (!desc) continue
+    safeAssert(
+      !('get' in desc && typeof desc.get === 'function'),
+      `${label} field "${key}" must be a data property for field-level audit`,
+    )
+    out[key] = cloneWithScopedPathMask(desc.value, matcher, label, [...pathSegments, key], seen)
+  }
+  return out
+}
+
+function maskExactAllowedEtcPathsInText(text, allowedExactSet) {
+  return text.replace(ETC_FAST_HTTPS_TOKEN_RE, (token) => (
+    allowedExactSet.has(token) ? VERIFIED_CONFIG_PATH_PLACEHOLDER : token
+  ))
+}
+
+function cloneRenderedBlocksWithAllowedEtcPaths(value, allowedExactSet, label, seen = new WeakMap()) {
+  if (typeof value === 'string') {
+    return maskExactAllowedEtcPathsInText(value, allowedExactSet)
+  }
+  if (value === null || typeof value !== 'object') {
+    return value
+  }
+  if (seen.has(value)) {
+    return seen.get(value)
+  }
+  if (Array.isArray(value)) {
+    const lengthDesc = Object.getOwnPropertyDescriptor(value, 'length')
+    safeAssert(
+      lengthDesc !== undefined
+        && !('get' in lengthDesc && typeof lengthDesc.get === 'function')
+        && typeof lengthDesc.value === 'number'
+        && Number.isInteger(lengthDesc.value)
+        && lengthDesc.value >= 0,
+      `${label} render array could not be safely cloned for audit`,
+    )
+    const out = []
+    seen.set(value, out)
+    for (let i = 0; i < lengthDesc.value; i += 1) {
+      const desc = Object.getOwnPropertyDescriptor(value, i)
+      if (!desc) continue
+      safeAssert(
+        !('get' in desc && typeof desc.get === 'function'),
+        `${label} render element #${i} must be a data property for audit`,
+      )
+      out[i] = cloneRenderedBlocksWithAllowedEtcPaths(desc.value, allowedExactSet, label, seen)
+    }
+    return out
+  }
+  const out = {}
+  seen.set(value, out)
+  for (const key of Object.keys(value)) {
+    const desc = Object.getOwnPropertyDescriptor(value, key)
+    if (!desc) continue
+    safeAssert(
+      !('get' in desc && typeof desc.get === 'function'),
+      `${label} render field "${key}" must be a data property for audit`,
+    )
+    out[key] = cloneRenderedBlocksWithAllowedEtcPaths(desc.value, allowedExactSet, label, seen)
+  }
+  return out
+}
+
 function renderAndAuditLogOutput(
   tool,
   args,
@@ -524,29 +633,109 @@ function renderAndAuditLogOutput(
   additionalForbidden = [],
   options = {},
 ) {
-  const allowOfficialConfigPaths = options.allowOfficialConfigPaths === true
-  if (allowOfficialConfigPaths) {
-    if (result?.error !== undefined && result?.error !== null) {
-      safeAssert(
-        !JSON.stringify(result.error).includes('/etc/fast-https'),
-        `${label} error payload must not leak /etc/fast-https`,
-      )
-    }
-    if (result?.warning !== undefined && result?.warning !== null) {
-      safeAssert(
-        !JSON.stringify(result.warning).includes('/etc/fast-https'),
-        `${label} warning payload must not leak /etc/fast-https`,
-      )
+  const contract = options.officialConfigContract ?? null
+  if (contract === null) {
+    return renderAndAuditModelOutput(
+      tool,
+      args,
+      result,
+      targetCfg,
+      label,
+      buildExtraForbidden(cfg, additionalForbidden, { allowOfficialConfigPaths: false }),
+    )
+  }
+
+  safeAssert(
+    contract === 'config_test' || contract === 'site_list',
+    `${label} unsupported officialConfigContract`,
+  )
+
+  /** @type {Set<string>} */
+  let allowedExactSet
+  /** @type {(segments: (string | number)[], val: string) => boolean} */
+  let fieldMatcher
+
+  if (contract === 'config_test') {
+    safeAssert(
+      result?.data?.valid === true && result?.data?.file === SSH_LOG_LAB_EXPECTED_CONFIG_FILE,
+      `${label} config validate must return valid=true and expected lab config file`,
+    )
+    allowedExactSet = new Set([SSH_LOG_LAB_EXPECTED_CONFIG_FILE])
+    fieldMatcher = (segments, val) => (
+      segments.length === 2
+      && segments[0] === 'data'
+      && segments[1] === 'file'
+      && val === SSH_LOG_LAB_EXPECTED_CONFIG_FILE
+    )
+  } else {
+    const includeDirs = result?.data?.include_dirs
+    const sites = result?.data?.sites
+    safeAssert(
+      Array.isArray(includeDirs)
+        && includeDirs.length >= 1
+        && includeDirs.every((d) => d === SSH_LOG_LAB_EXPECTED_INCLUDE_DIR),
+      `${label} site list include_dirs must match expected lab config directory`,
+    )
+    safeAssert(
+      Array.isArray(sites) && sites.length >= 1,
+      `${label} site list must return a non-empty sites array`,
+    )
+    safeAssert(
+      sites.every((s) => s !== null && typeof s === 'object' && typeof s.file === 'string' && LAB_SITE_FILE_RE.test(s.file)),
+      `${label} site list entries must carry valid lab site file paths`,
+    )
+    safeAssert(
+      sites.some((s) => s?.name === SSH_LOG_LAB_EXPECTED_SITE_NAME && s?.enabled === true && s?.file === SSH_LOG_LAB_EXPECTED_SITE_FILE),
+      `${label} site list must include enabled expected lab site`,
+    )
+    allowedExactSet = new Set([...includeDirs, ...sites.map((s) => s.file)])
+    fieldMatcher = (segments, val) => {
+      if (segments.length === 3 && segments[0] === 'data' && segments[1] === 'include_dirs' && typeof segments[2] === 'number') {
+        return val === SSH_LOG_LAB_EXPECTED_INCLUDE_DIR
+      }
+      if (
+        segments.length === 4
+        && segments[0] === 'data'
+        && segments[1] === 'sites'
+        && typeof segments[2] === 'number'
+        && segments[3] === 'file'
+      ) {
+        return LAB_SITE_FILE_RE.test(val)
+      }
+      return false
     }
   }
-  return renderAndAuditModelOutput(
-    tool,
+
+  // Capture the exact rendered blocks produced during a single render() call.
+  let capturedRendered
+  const capturingTool = {
+    ...tool,
+    output: {
+      ...tool.output,
+      render(renderArgs, renderResult) {
+        capturedRendered = tool.output.render(renderArgs, renderResult)
+        return capturedRendered
+      },
+    },
+  }
+
+  const primaryText = renderAndAuditModelOutput(
+    capturingTool,
     args,
     result,
     targetCfg,
     label,
-    buildExtraForbidden(cfg, additionalForbidden, { allowOfficialConfigPaths }),
+    buildExtraForbidden(cfg, additionalForbidden, { allowOfficialConfigPaths: true }),
   )
+
+  const strictForbidden = buildExtraForbidden(cfg, additionalForbidden, { allowOfficialConfigPaths: false })
+  const auditedResult = cloneWithScopedPathMask(result, fieldMatcher, `${label} result`)
+  assertNoFailureSensitiveLeak(auditedResult, targetCfg, `${label} scoped result`, strictForbidden)
+
+  const auditedRendered = cloneRenderedBlocksWithAllowedEtcPaths(capturedRendered, allowedExactSet, `${label} render`)
+  assertNoFailureSensitiveLeak(auditedRendered, targetCfg, `${label} scoped full render`, strictForbidden)
+
+  return primaryText
 }
 
 function getAllPrivacySecrets() {
@@ -967,45 +1156,42 @@ export async function runSshLog12Coexistence(env, label = 'SSH-LOG-12 coexistenc
       args: { action: 'access', server, since: '30m', limit: 50 },
       remoteArgv: [env.cfg.cliPath, 'logs', 'access', '--since', '30m', '--limit', '51', '--json'],
       extra: extraSecrets,
-      allowOfficialConfigPaths: false,
+      officialConfigContract: null,
     },
     {
       tool: 'fast_https_server',
       args: { action: 'probe', server },
       remoteArgv: [env.cfg.cliPath, 'service', 'version', '--json'],
       extra: [],
-      allowOfficialConfigPaths: false,
+      officialConfigContract: null,
     },
     {
       tool: 'fast_https_config',
       args: { action: 'test', server },
       remoteArgv: [env.cfg.cliPath, 'config', 'validate', '--json'],
       extra: [],
-      allowOfficialConfigPaths: true,
-      checkContract: (res) => res.data?.valid === true && typeof res.data?.file === 'string' && isAbsolute(res.data.file),
+      officialConfigContract: 'config_test',
     },
     {
       tool: 'fast_https_runtime',
       args: { action: 'status', server },
       remoteArgv: [env.cfg.cliPath, 'runtime', 'status', '--json'],
       extra: [],
-      allowOfficialConfigPaths: false,
+      officialConfigContract: null,
     },
     {
       tool: 'fast_https_site',
       args: { action: 'list', server },
       remoteArgv: [env.cfg.cliPath, 'site', 'list', '--json'],
       extra: [],
-      allowOfficialConfigPaths: true,
-      checkContract: (res) => Array.isArray(res.data?.sites)
-        && res.data.sites.every((site) => typeof site?.file === 'string' && isAbsolute(site.file)),
+      officialConfigContract: 'site_list',
     },
     {
       tool: 'fast_https_cert',
       args: { action: 'list', server },
       remoteArgv: [env.cfg.cliPath, 'cert', 'list', '--json'],
       extra: [],
-      allowOfficialConfigPaths: false,
+      officialConfigContract: null,
     },
   ]
   const startSpawn = env.subprocess.spawnCalls.length
@@ -1024,13 +1210,10 @@ export async function runSshLog12Coexistence(env, label = 'SSH-LOG-12 coexistenc
       env.cfg.targets.reader,
       `${label}/${s.tool}`,
       s.extra,
-      { allowOfficialConfigPaths: s.allowOfficialConfigPaths },
+      { officialConfigContract: s.officialConfigContract },
     )
     const rec = assertSingleSshLogExecution(env, env.cfg.targets.reader, stepSpawn, stepRecord, s.remoteArgv, `${label}/${s.tool}`)
     safeAssert(rec.exitCode === 0 && res.success === true, `${label}/${s.tool} must succeed with exit code 0`)
-    if (typeof s.checkContract === 'function') {
-      safeAssert(s.checkContract(res), `${label}/${s.tool} response did not satisfy official path contract`)
-    }
   }
   const totalSpawns = env.subprocess.spawnCalls.slice(startSpawn).length
   const totalRecords = env.subprocess.executionRecords.slice(startRecord).length
