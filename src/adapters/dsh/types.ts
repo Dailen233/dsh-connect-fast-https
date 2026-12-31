@@ -23,6 +23,29 @@ export interface DshLayoutService {
   selectPanel(panelId: string | null): void
 }
 
+export interface DshConnectionRpcResult<T = unknown> {
+  readonly ok: boolean
+  readonly value?: T
+  readonly error?: {
+    readonly code: string
+    readonly message: string
+    readonly details?: object
+  }
+}
+
+export interface DshConnectionRpc {
+  call(
+    channel: string,
+    endpoint: string,
+    payload: unknown,
+    signal?: AbortSignal,
+  ): Promise<DshConnectionRpcResult>
+}
+
+export interface DshConnectionService {
+  readonly rpc: DshConnectionRpc
+}
+
 export interface DshClientContext {
   slots: DshSlotRegistry
   get?(serviceName: string): unknown

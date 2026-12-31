@@ -1,33 +1,37 @@
 /**
- * State controller hook for the Fast-Https workbench.
+ * Root state controller for the Fast-Https workbench.
  *
- * Keeps navigation, display preferences, log filters, and demo patrol state
- * isolated inside React without touching global browser state.
+ * Strictly separates display state (theme, density, timezone, drawers) from
+ * async RPC state so visual toggles and re-renders never trigger extra host
+ * requests. Holds the latest real `ServerObservation` per target and the active
+ * log query snapshot so drawers read cached state with zero extra calls.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type {
-  LogKind,
-  ServerSummary,
-  TimeWindowMinutes,
-  WorkbenchDataPort,
-  WorkbenchDisplayPrefs,
-  WorkbenchPageId,
-  WorkbenchThemeMode,
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  createIdleState,
+  isAbortError,
+  type AsyncState,
+  type LogKind,
+  type LogQuerySnapshot,
+  type LogSince,
+  type ServerListSnapshot,
+  type ServerObservation,
+  type WorkbenchDataPort,
+  type WorkbenchDisplayPrefs,
+  type WorkbenchPageId,
+  type WorkbenchThemeMode,
 } from '../../contracts/workbench'
 
-export interface PatrolJobState {
-  serverIds: string[]
-  kind: LogKind
-  minutes: TimeWindowMinutes
-  running: boolean
-  doneCount: number
-  cancelled: boolean
+export interface DrawerContentState {
+  kind: 'prefs' | 'scope'
 }
 
-export interface DrawerContentState {
-  kind: 'prefs' | 'scope' | 'record'
-  recordId?: number
+export interface LogsNavIntent {
+  serverId: string
+  kind: LogKind
+  since: LogSince
+  nonce: number
 }
 
 const DEFAULT_PREFS: WorkbenchDisplayPrefs = {
@@ -38,33 +42,81 @@ const DEFAULT_PREFS: WorkbenchDisplayPrefs = {
 }
 
 export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchThemeMode) {
-  const servers: ServerSummary[] = useMemo(() => port.listServers(), [port])
-  const initialServerId = servers[0]?.id ?? ''
-
   const [page, setPage] = useState<WorkbenchPageId>('overview')
   const [previousPage, setPreviousPage] = useState<WorkbenchPageId | null>(null)
-  const [serverId, setServerId] = useState<string>(initialServerId)
-  const [logKind, setLogKind] = useState<LogKind>('access')
-  const [minutes, setMinutes] = useState<TimeWindowMinutes>(30)
+  const [serverId, setServerId] = useState<string>('')
+  const [logsIntent, setLogsIntent] = useState<LogsNavIntent | null>(null)
   const [prefs, setPrefs] = useState<WorkbenchDisplayPrefs>(DEFAULT_PREFS)
   const [drawer, setDrawer] = useState<DrawerContentState | null>(null)
-  const [selectedSettingsId, setSelectedSettingsId] = useState<string>(initialServerId)
-  const [probedIds, setProbedIds] = useState<ReadonlySet<string>>(() => new Set())
-  const [patrolSelection, setPatrolSelection] = useState<ReadonlySet<string>>(() => new Set())
-  const [patrolKind, setPatrolKind] = useState<LogKind>('access')
-  const [patrolMinutes, setPatrolMinutes] = useState<TimeWindowMinutes>(30)
-  const [patrolJob, setPatrolJob] = useState<PatrolJobState | null>(null)
+  const [selectedSettingsId, setSelectedSettingsId] = useState<string>('')
+  const [serversState, setServersState] = useState<AsyncState<ServerListSnapshot>>(
+    () => createIdleState<ServerListSnapshot>(),
+  )
+  const [observations, setObservations] = useState<Record<string, ServerObservation>>({})
+  const [activeLogSnapshot, setActiveLogSnapshot] = useState<LogQuerySnapshot | null>(null)
 
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const serversAbortRef = useRef<AbortController | null>(null)
+  const serversSeqRef = useRef(0)
+  const intentNonceRef = useRef(0)
 
-  const clearPatrolTimer = useCallback(() => {
-    if (timerRef.current !== null) {
-      clearInterval(timerRef.current)
-      timerRef.current = null
+  const refreshServers = useCallback(async () => {
+    serversAbortRef.current?.abort()
+    const controller = new AbortController()
+    serversAbortRef.current = controller
+    const seq = ++serversSeqRef.current
+
+    setServersState((prev) => ({
+      phase: 'loading',
+      data: prev.data,
+      error: null,
+      updatedAt: prev.updatedAt,
+    }))
+
+    try {
+      const snapshot = await port.listServers(controller.signal)
+      if (controller.signal.aborted || seq !== serversSeqRef.current) return
+      const now = new Date().toISOString()
+      setServersState({
+        phase: snapshot.servers.length > 0 ? 'success' : 'empty',
+        data: snapshot,
+        error: null,
+        updatedAt: now,
+      })
+      const firstId = snapshot.servers[0]?.id ?? ''
+      setServerId((prev) => (prev && snapshot.servers.some((s) => s.id === prev) ? prev : firstId))
+      setSelectedSettingsId((prev) =>
+        prev && snapshot.servers.some((s) => s.id === prev) ? prev : firstId,
+      )
+    } catch (error) {
+      if (controller.signal.aborted || seq !== serversSeqRef.current) return
+      if (isAbortError(error, controller.signal)) {
+        setServersState((prev) => ({ ...prev, phase: 'cancelled' }))
+        return
+      }
+      const code =
+        typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string'
+          ? (error as { code: string }).code
+          : 'CONNECTION_FAILED'
+      const message = error instanceof Error ? error.message : '加载服务器列表失败'
+      setServersState((prev) => ({
+        phase: 'error',
+        data: prev.data,
+        error: { code, message },
+        updatedAt: prev.updatedAt,
+      }))
     }
-  }, [])
+  }, [port])
 
-  useEffect(() => clearPatrolTimer, [clearPatrolTimer])
+  useEffect(() => {
+    void refreshServers()
+    return () => {
+      serversAbortRef.current?.abort()
+    }
+  }, [refreshServers])
+
+  const recordObservation = useCallback((obs: ServerObservation) => {
+    setObservations((prev) => ({ ...prev, [obs.serverId]: obs }))
+  }, [])
 
   const resolvedTheme: WorkbenchThemeMode =
     prefs.themePreference === 'host' ? hostTheme : prefs.themePreference
@@ -76,12 +128,11 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
   }, [])
 
   const openLogs = useCallback(
-    (targetId: string, kind: LogKind, fromPage?: WorkbenchPageId, nextMinutes: TimeWindowMinutes = 30) => {
+    (targetId: string, kind: LogKind = 'access', fromPage?: WorkbenchPageId, since: LogSince = '30m') => {
       setDrawer(null)
       setServerId(targetId)
-      setLogKind(kind)
-      setMinutes(nextMinutes)
       setPreviousPage(fromPage ?? null)
+      setLogsIntent({ serverId: targetId, kind, since, nonce: ++intentNonceRef.current })
       setPage('logs')
     },
     [],
@@ -94,64 +145,18 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
     setPage('detail')
   }, [])
 
+  const openDiagnosis = useCallback((targetId: string, fromPage?: WorkbenchPageId) => {
+    setDrawer(null)
+    setServerId(targetId)
+    setPreviousPage(fromPage ?? 'overview')
+    setPage('diagnosis')
+  }, [])
+
   const openSettings = useCallback((focusServerId?: string) => {
     setDrawer(null)
     if (focusServerId) setSelectedSettingsId(focusServerId)
     setPage('settings')
   }, [])
-
-  const openNewPatrol = useCallback(
-    (preselectId?: string) => {
-      setDrawer(null)
-      if (!patrolJob?.running) {
-        setPatrolJob(null)
-        setPatrolSelection(preselectId ? new Set([preselectId]) : new Set())
-        const found = servers.find((s) => s.id === preselectId)
-        setPatrolKind(found?.defaultLogKind ?? 'access')
-        setPatrolMinutes(30)
-      }
-      setPage('patrol')
-    },
-    [patrolJob?.running, servers],
-  )
-
-  const startPatrol = useCallback(() => {
-    if (patrolSelection.size === 0 || patrolJob?.running) return
-    const ids = [...patrolSelection]
-    clearPatrolTimer()
-    setPatrolJob({
-      serverIds: ids,
-      kind: patrolKind,
-      minutes: patrolMinutes,
-      running: true,
-      doneCount: 0,
-      cancelled: false,
-    })
-    timerRef.current = setInterval(() => {
-      setPatrolJob((prev) => {
-        if (!prev || !prev.running) {
-          clearPatrolTimer()
-          return prev
-        }
-        const nextDone = prev.doneCount + 1
-        if (nextDone >= prev.serverIds.length) {
-          clearPatrolTimer()
-          return { ...prev, doneCount: prev.serverIds.length, running: false }
-        }
-        return { ...prev, doneCount: nextDone }
-      })
-    }, 650)
-  }, [clearPatrolTimer, patrolJob?.running, patrolKind, patrolMinutes, patrolSelection])
-
-  const cancelPatrol = useCallback(() => {
-    clearPatrolTimer()
-    setPatrolJob((prev) => (prev && prev.running ? { ...prev, running: false, cancelled: true } : prev))
-  }, [clearPatrolTimer])
-
-  const resetPatrol = useCallback(() => {
-    clearPatrolTimer()
-    setPatrolJob(null)
-  }, [clearPatrolTimer])
 
   const toggleTheme = useCallback(() => {
     setPrefs((prev) => {
@@ -164,52 +169,32 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
     setPrefs((prev) => ({ ...prev, ...patch }))
   }, [])
 
-  const runProbe = useCallback((targetId: string) => {
-    const result = port.probeConnection(targetId)
-    if (result.ok) {
-      setProbedIds((prev) => {
-        const next = new Set(prev)
-        next.add(targetId)
-        return next
-      })
-    }
-    return result
-  }, [port])
-
   return {
-    servers,
+    servers: serversState.data?.servers ?? [],
+    hostInfo: serversState.data?.host ?? null,
+    serversState,
+    refreshServers,
+    observations,
+    recordObservation,
+    activeLogSnapshot,
+    setActiveLogSnapshot,
     page,
     previousPage,
     serverId,
     setServerId,
-    logKind,
-    setLogKind,
-    minutes,
-    setMinutes,
+    logsIntent,
     prefs,
     resolvedTheme,
     drawer,
     setDrawer,
     selectedSettingsId,
     setSelectedSettingsId,
-    probedIds,
-    patrolSelection,
-    setPatrolSelection,
-    patrolKind,
-    setPatrolKind,
-    patrolMinutes,
-    setPatrolMinutes,
-    patrolJob,
     navigate,
     openLogs,
     openServerDetail,
+    openDiagnosis,
     openSettings,
-    openNewPatrol,
-    startPatrol,
-    cancelPatrol,
-    resetPatrol,
     toggleTheme,
     updatePrefs,
-    runProbe,
   }
 }

@@ -13,6 +13,7 @@ import { Config } from './lib/config.js'
 import { ServerRegistry } from './lib/service.js'
 import { attachSkills } from './lib/skills.js'
 import { registerTools } from './lib/tools.js'
+import { attachWorkbenchRpc } from './lib/workbench-rpc.js'
 
 export { Config }
 
@@ -20,8 +21,8 @@ export { Config }
 export const name = 'dsh-connect-fast-https'
 
 /**
- * The tool registry is required. `skills` is injected optionally via
- * `ctx.inject(['skills'], ...)` so tools still mount if skills are disabled.
+ * The tool registry is required. `skills` and `connection`/`webServer` are
+ * injected optionally so tools still mount on stripped or headless profiles.
  */
 export const inject = ['tools']
 
@@ -50,4 +51,5 @@ export function apply(ctx, config) {
 
   ctx.effect(() => registerTools(ctx.tools, registry), 'dsh-connect-fast-https.tools')
   attachSkills(ctx, { logger: log })
+  attachWorkbenchRpc(ctx, registry, { logger: log })
 }

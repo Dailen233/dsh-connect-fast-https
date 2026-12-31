@@ -62,7 +62,7 @@ export function WorkbenchNav({
 
         <div className="fh-wb-right fh-wb-flex">
           <Tag icon="shield" demo={dataMode === 'demo'}>
-            {dataMode === 'demo' ? '只读演示' : '只读'}
+            {dataMode === 'demo' ? '只读演示' : '实时只读'}
           </Tag>
           {onReturnToHost ? (
             <Button

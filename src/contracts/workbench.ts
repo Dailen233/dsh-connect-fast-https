@@ -1,8 +1,8 @@
 /**
- * Host-agnostic workbench data contracts for Fast-Https UI.
+ * Host-agnostic async workbench data contracts for Fast-Https UI.
  *
- * UI components consume only these interfaces. Host-specific loaders, theme
- * bindings, navigation, and future MCP Apps / Windows adapters live outside
+ * UI components consume only these interfaces. Host-specific RPC/transport,
+ * theme, navigation, and future MCP Apps / Windows adapters live outside
  * `src/ui/` and satisfy `WorkbenchDataPort` / `WorkbenchHostAdapter`.
  */
 
@@ -16,7 +16,11 @@ export type WorkbenchPageId =
 
 export type LogKind = 'access' | 'error'
 
-export type TimeWindowMinutes = 15 | 30 | 60
+export type LogSince = '15m' | '30m' | '1h' | '6h' | '24h'
+
+export type LogSourceState = 'scanned' | 'empty' | 'missing' | 'unknown'
+
+export type RequestPhase = 'idle' | 'loading' | 'success' | 'empty' | 'error' | 'cancelled'
 
 export type StatusTone = 'blue' | 'green' | 'amber' | 'red' | 'violet' | 'dim'
 
@@ -39,50 +43,20 @@ export interface WorkbenchDisplayPrefs {
   timezone: WorkbenchTimezone
 }
 
-export type QueryProblemCode =
-  | 'PERMISSION_DENIED'
-  | 'COMMAND_NOT_ALLOWED'
-  | 'LOG_SOURCE_UNAVAILABLE'
-  | 'missing'
-  | 'unknown'
-
-export interface QueryProblem {
-  title: string
-  code: QueryProblemCode
-  tone: StatusTone
-  reason: string
-  suggestion: string
+export interface ApiError {
+  code: string
+  message: string
 }
 
-export interface LogRecord {
-  id: number
-  /** Clock offset `MM:SS` within the snapshot hour for demo formatting, or ISO timestamp in live mode. */
-  time: string
-  status: number | 'ERROR'
-  method: string
-  pathOrMessage: string
-  host: string
-  hostRedacted?: boolean
-  queryStripped?: boolean
-  errorExplanation?: string
+export interface AsyncState<T> {
+  phase: RequestPhase
+  data: T | null
+  error: ApiError | null
+  updatedAt: string | null
 }
 
-export interface LogQueryResult {
-  serverId: string
-  kind: LogKind
-  minutes: TimeWindowMinutes
-  dataMode: DataMode
-  snapshotDate: string
-  sourceState: 'scanned' | 'empty' | 'missing' | 'unknown'
-  rangeComplete: boolean
-  limitTruncated: boolean
-  outputTruncated: boolean
-  outputBytes?: number
-  scannedBytes: number
-  skippedNonJsonLines?: number
-  warnings: string[]
-  problem: QueryProblem | null
-  records: LogRecord[]
+export function createIdleState<T>(): AsyncState<T> {
+  return { phase: 'idle', data: null, error: null, updatedAt: null }
 }
 
 export interface ServerPermissions {
@@ -97,100 +71,245 @@ export interface ServerSummary {
   id: string
   label: string
   mode: 'ssh' | 'local'
-  readonly: true
-  defaultLogKind: LogKind
-  snapshotTime: string
-  queryOk: boolean
-  outcomeLabel: string
-  outcomeTone: StatusTone
-  outcomeSummary: string
-  outcomeExplain: string
-  errorCode?: QueryProblemCode
+  operations: 'read-only'
   permissions: ServerPermissions
 }
 
-export interface RuntimeMetricsSnapshot {
-  pid: number
-  startedAt: string
-  totalRequests: number
-  totalAccepted: number
-  note: string
+export interface HostInfo {
+  pluginName: string
+  pluginVersion: string
+  nodeVersion: string
+  readonly: true
+  defaultServerStatus: string
+  commandTimeoutSecs: number
+  maxReadBytes: number
 }
 
-export interface SiteSummary {
-  name: string
-  serverName: string
-  port: number
-  enabled: boolean
-  note: string
+export interface ServerListSnapshot {
+  servers: ServerSummary[]
+  host: HostInfo
 }
 
-export interface ServerDetailSnapshot {
+export interface ServerObservation {
   serverId: string
-  cliVersion: string
-  hasExtendedSnapshot: boolean
-  runtimeStatus?: { label: string; tone: StatusTone }
-  serviceStatus?: { label: string; tone: StatusTone; problemCode?: string; explanation: string }
-  configValidation?: { label: string; tone: StatusTone }
-  siteCount?: number
-  metrics?: RuntimeMetricsSnapshot
-  sites?: SiteSummary[]
-  certNote?: string
-}
-
-export interface DiagnosisEvent {
-  id: number
-  time: string
-  kind: LogKind
-  recordId: number
-  title: string
-  host: string
-  badge: string
+  source: 'logs' | 'patrol' | 'probe' | 'detail' | 'diagnosis'
+  label: string
+  status: 'ok' | 'empty' | 'missing' | 'error'
   tone: StatusTone
-  detailTitle: string
-  evidenceNote: string
+  summary: string
+  errorCode?: string
+  observedAt: string
+  logKind?: LogKind
 }
 
-export interface DiagnosisSnapshot {
+export interface OperationResult<T> {
+  success: boolean
   serverId: string
-  dataMode: DataMode
-  accessCount: number
-  error502Count: number
-  upstreamErrorCount: number
-  rangeComplete: boolean
-  events: DiagnosisEvent[]
-  adviceTitle: string
-  adviceBody: string
-  unavailableReason?: string
+  data: T | null
+  error: ApiError | null
+  warning?: string
+  untrusted: true
+  observedAt: string
 }
 
-export interface ConnectionProbeResult {
-  serverId: string
-  dataMode: DataMode
-  ok: boolean
-  message: string
+export interface ProbeData {
+  cli_version?: string | null
+  server_version?: string | null
+}
+
+export interface ServiceStatusData {
+  status?: string
+  running?: boolean
+  pid?: number | null
+  stale_pid?: boolean
+  source?: string
+  [key: string]: unknown
+}
+
+export interface RuntimeStatusData {
+  state?: string
+  status?: string
+  running?: boolean
+  source?: string
+  pid?: number | null
+  started_at?: string | null
+  observed_at?: string | null
+  uptime_seconds?: number | null
+  uptime_secs?: number | null
+  requests?: {
+    active?: number | null
+    total?: number | null
+  } | null
+  connections?: {
+    accepted_total?: number | null
+    active?: number | null
+    closed_total?: number | null
+    rejected_total?: number | null
+  } | null
+  req_total?: number | null
+  accepted_total?: number | null
+  conn_accepted?: number | null
+  conn_closed?: number | null
+  active_connections?: number | null
+  [key: string]: unknown
+}
+
+export interface ConfigTestData {
+  valid?: boolean
+  file?: string
+  errors?: unknown[]
+  warnings?: unknown[]
+  [key: string]: unknown
+}
+
+export interface ConfigShowData {
+  source?: string
+  sites?: unknown[]
+  [key: string]: unknown
+}
+
+export interface SiteItem {
+  name?: string
+  server_name?: string
+  listen?: string | number
+  port?: number
+  enabled?: boolean
+  tls?: boolean
+  file?: string
+  [key: string]: unknown
+}
+
+export interface SiteListData {
+  sites?: SiteItem[]
+  include_dirs?: string[]
+  [key: string]: unknown
+}
+
+export interface CertItem {
+  domain?: string
+  domains?: string[]
+  status?: string
+  expires_at?: string
+  not_after?: string
+  days_left?: number
+  issuer?: string
+  [key: string]: unknown
+}
+
+export interface CertListData {
+  certs?: CertItem[]
+  certificates?: CertItem[]
+  [key: string]: unknown
+}
+
+export interface CertCheckData {
+  domain?: string
+  passed?: boolean
+  valid?: boolean
+  status?: string
+  expires_at?: string
+  days_left?: number
+  [key: string]: unknown
+}
+
+export interface LogQueryParams {
+  server: string
+  action: LogKind
+  since: LogSince
+  limit: number
+  domain?: string
+  status?: string
+}
+
+export interface LogRecord {
+  kind?: string
+  time?: string
+  timestamp?: string
+  status?: number | string
+  method?: string
+  path?: string
+  host?: string
+  level?: string
+  message?: string
+  reason?: string
+  rule?: string
+  remote_addr?: string
+  client?: string
+  redacted?: boolean
+  [key: string]: unknown
+}
+
+export interface LogTimeRange {
+  since?: string
+  earliest_scanned?: string
+  latest_scanned?: string
+  [key: string]: unknown
+}
+
+export interface LogQueryData {
+  server: string
+  action: LogKind
+  records: LogRecord[]
+  returned_count: number
+  source_state: LogSourceState
+  source_state_basis?: string
+  cli_version?: string | null
+  time_range?: LogTimeRange | null
+  range_complete: boolean
+  scan_truncated: boolean
+  output_truncated: boolean
+  limit_truncated: boolean
+  record_truncated: boolean
+  context_truncated: boolean
+  truncated: boolean
+  warnings: string[]
+  redacted?: boolean
+  scanned_bytes?: number
+}
+
+export interface LogQuerySnapshot {
+  params: LogQueryParams
+  result: OperationResult<LogQueryData>
 }
 
 export interface WorkbenchDataPort {
   readonly dataMode: DataMode
-  readonly snapshotDate: string
-  readonly snapshotHourCst: number
-  readonly snapshotHourUtc: number
-  readonly snapshotMinute: string
-  listServers(): ServerSummary[]
-  queryLogs(serverId: string, kind: LogKind, minutes: TimeWindowMinutes): LogQueryResult
-  getServerDetail(serverId: string): ServerDetailSnapshot
-  getDiagnosis(serverId: string): DiagnosisSnapshot
-  probeConnection(serverId: string): ConnectionProbeResult
+  listServers(signal?: AbortSignal): Promise<ServerListSnapshot>
+  probeServer(serverId: string, signal?: AbortSignal): Promise<OperationResult<ProbeData>>
+  queryLogs(params: LogQueryParams, signal?: AbortSignal): Promise<OperationResult<LogQueryData>>
+  getServiceStatus(serverId: string, signal?: AbortSignal): Promise<OperationResult<ServiceStatusData>>
+  getRuntimeStatus(serverId: string, signal?: AbortSignal): Promise<OperationResult<RuntimeStatusData>>
+  getConfigTest(serverId: string, signal?: AbortSignal): Promise<OperationResult<ConfigTestData>>
+  getConfigShow(serverId: string, signal?: AbortSignal): Promise<OperationResult<ConfigShowData>>
+  getSiteList(serverId: string, signal?: AbortSignal): Promise<OperationResult<SiteListData>>
+  getCertList(serverId: string, signal?: AbortSignal): Promise<OperationResult<CertListData>>
+  checkCert(serverId: string, domain: string, signal?: AbortSignal): Promise<OperationResult<CertCheckData>>
 }
 
 export interface WorkbenchHostAdapter {
   /** Resolved theme reported by the host shell. */
   hostTheme: WorkbenchThemeMode
-  /** Subscribe to host theme changes. Returns unsubscribe function. */
-  subscribeHostTheme?: (listener: (mode: WorkbenchThemeMode) => void) => () => void
   /** Optional host callback to return to the primary conversation surface without resetting session state. */
   onReturnToHost?: () => void
-  /** Host name shown only in read-only metadata areas. */
+  /** Host name shown in read-only metadata areas. */
   hostLabel?: string
+}
+
+/** Error thrown when an async workbench call is aborted by user or unmount. */
+export class WorkbenchAbortError extends Error {
+  constructor(message = '请求已取消') {
+    super(message)
+    this.name = 'AbortError'
+  }
+}
+
+export function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true
+  if (error instanceof Error && (error.name === 'AbortError' || error.message === 'ABORTED')) {
+    return true
+  }
+  if (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'ABORTED') {
+    return true
+  }
+  return false
 }

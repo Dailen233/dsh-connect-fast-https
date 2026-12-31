@@ -1,33 +1,43 @@
 /**
- * Page 1: 服务器总览 (Server Overview) — primary landing view aligned with FH-05C.
+ * Page 1: 服务器总览 (Server Overview) — live authorized targets & last observations.
  */
 
 import { useMemo, useState } from 'react'
-import { formatSnapshotClock, formatTimezoneLabel } from '../../adapters/demo/demo-data'
-import type { DataMode, LogKind, ServerSummary, WorkbenchTimezone } from '../../contracts/workbench'
+import type {
+  AsyncState,
+  DataMode,
+  LogKind,
+  ServerListSnapshot,
+  ServerObservation,
+  ServerSummary,
+  WorkbenchTimezone,
+} from '../../contracts/workbench'
+import { formatTimestamp, formatTimezoneLabel } from '../utils/format'
 import { Button, SearchInput, SegmentedControl } from '../components/Controls'
 import { DataTable, type TableColumn } from '../components/DataTable'
 import { Icon } from '../components/Icons'
 import { MetricTile } from '../components/MetricCard'
 import { PageHeader } from '../components/PageHeader'
-import { DemoNotice, EmptyState } from '../components/StateFeedback'
+import { EmptyState, InfoBanner, ProblemPanel, SkeletonLines } from '../components/StateFeedback'
 import { StatusDot, Tag } from '../components/StatusTag'
 
-type FilterGroup = 'all' | 'ok' | 'missing'
+type FilterGroup = 'all' | 'untested' | 'ok' | 'issue'
 
 export function OverviewPage({
-  servers,
   dataMode,
+  serversState,
+  observations,
   timezone,
-  snapshotMinute,
+  onRefresh,
   onNewPatrol,
   onOpenDetail,
   onOpenLogs,
 }: {
-  servers: readonly ServerSummary[]
   dataMode: DataMode
+  serversState: AsyncState<ServerListSnapshot>
+  observations: Readonly<Record<string, ServerObservation>>
   timezone: WorkbenchTimezone
-  snapshotMinute: string
+  onRefresh: () => void
   onNewPatrol: () => void
   onOpenDetail: (serverId: string) => void
   onOpenLogs: (serverId: string, kind: LogKind) => void
@@ -35,18 +45,33 @@ export function OverviewPage({
   const [group, setGroup] = useState<FilterGroup>('all')
   const [query, setQuery] = useState('')
 
-  const okCount = useMemo(() => servers.filter((s) => s.queryOk).length, [servers])
-  const failCount = servers.length - okCount
+  const servers = serversState.data?.servers ?? []
+
+  const counts = useMemo(() => {
+    let tested = 0
+    let ok = 0
+    let issue = 0
+    for (const s of servers) {
+      const obs = observations[s.id]
+      if (!obs) continue
+      tested++
+      if (obs.status === 'ok' || obs.status === 'empty') ok++
+      else issue++
+    }
+    return { total: servers.length, tested, untested: servers.length - tested, ok, issue }
+  }, [observations, servers])
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
     return servers.filter((server) => {
-      if (group === 'ok' && !server.queryOk) return false
-      if (group === 'missing' && server.queryOk) return false
+      const obs = observations[server.id]
+      if (group === 'untested' && obs) return false
+      if (group === 'ok' && (!obs || (obs.status !== 'ok' && obs.status !== 'empty'))) return false
+      if (group === 'issue' && (!obs || obs.status === 'ok' || obs.status === 'empty')) return false
       if (!q) return true
       return `${server.id} ${server.label}`.toLowerCase().includes(q)
     })
-  }, [group, query, servers])
+  }, [group, observations, query, servers])
 
   const columns: TableColumn<ServerSummary>[] = [
     {
@@ -59,7 +84,7 @@ export function OverviewPage({
           </span>
           <div>
             <b>{server.id}</b>
-            <small>{server.label}</small>
+            <small>{server.label || server.id}</small>
           </div>
         </div>
       ),
@@ -77,39 +102,69 @@ export function OverviewPage({
     },
     {
       key: 'lastQuery',
-      header: '最近查询',
+      header: '最近操作',
       className: 'fh-wb-optional',
-      render: (server) => (server.defaultLogKind === 'error' ? '错误日志' : '访问日志'),
+      render: (server) => {
+        const obs = observations[server.id]
+        if (!obs) return <span className="fh-wb-tone-dim">—</span>
+        return (
+          <div>
+            <div>{obs.label}</div>
+            <small>{formatTimestamp(obs.observedAt, timezone)}</small>
+          </div>
+        )
+      },
     },
     {
       key: 'result',
-      header: '查询结果',
-      render: (server) => <StatusDot label={server.outcomeLabel} tone={server.outcomeTone} />,
+      header: '最近结果',
+      render: (server) => {
+        const obs = observations[server.id]
+        if (!obs) return <StatusDot label="未检测" tone="dim" />
+        const statusText =
+          obs.status === 'ok'
+            ? '查询成功'
+            : obs.status === 'empty'
+              ? '已扫描无匹配'
+              : obs.status === 'missing'
+                ? '日志源缺失'
+                : '查询失败'
+        return <StatusDot label={statusText} tone={obs.tone} />
+      },
     },
     {
       key: 'summary',
-      header: '返回记录 / 错误码',
+      header: '摘要 / 错误码',
       className: 'fh-wb-optional fh-wb-code',
-      render: (server) => server.outcomeSummary,
+      render: (server) => {
+        const obs = observations[server.id]
+        if (!obs) return '等待用户查询或巡检'
+        return obs.errorCode ? `${obs.errorCode}` : obs.summary
+      },
     },
     {
       key: 'actions',
       header: '操作',
-      render: (server) => (
-        <div className="fh-wb-actions">
-          <Button variant="link" onClick={() => onOpenDetail(server.id)}>
-            详情
-          </Button>
-          <Button
-            variant="link"
-            onClick={() => onOpenLogs(server.id, server.defaultLogKind)}
-          >
-            {server.queryOk ? '查看日志' : '查看结果'}
-          </Button>
-        </div>
-      ),
+      render: (server) => {
+        const obs = observations[server.id]
+        return (
+          <div className="fh-wb-actions">
+            <Button variant="link" onClick={() => onOpenDetail(server.id)}>
+              详情
+            </Button>
+            <Button
+              variant="link"
+              onClick={() => onOpenLogs(server.id, obs?.logKind ?? 'access')}
+            >
+              日志中心
+            </Button>
+          </div>
+        )
+      },
     },
   ]
+
+  const isLoading = serversState.phase === 'loading' && !serversState.data
 
   return (
     <>
@@ -117,11 +172,16 @@ export function OverviewPage({
         title="服务器总览"
         actions={
           <>
-            <small>
-              快照时间 12 月 30 日 {formatSnapshotClock(snapshotMinute, timezone)}{' '}
-              {formatTimezoneLabel(timezone)}
-            </small>
-            <Button variant="primary" icon="patrol" onClick={onNewPatrol}>
+            {serversState.updatedAt ? (
+              <small>
+                列表更新 {formatTimestamp(serversState.updatedAt, timezone)}{' '}
+                {formatTimezoneLabel(timezone)}
+              </small>
+            ) : null}
+            <Button disabled={serversState.phase === 'loading'} onClick={onRefresh}>
+              {serversState.phase === 'loading' ? '刷新中...' : '刷新列表'}
+            </Button>
+            <Button variant="primary" icon="patrol" disabled={servers.length === 0} onClick={onNewPatrol}>
               新建巡检
             </Button>
           </>
@@ -130,91 +190,116 @@ export function OverviewPage({
 
       <div className="fh-wb-stack">
         {dataMode === 'demo' ? (
-          <DemoNotice>
-            当前为 <b>只读演示数据</b>（源自 FH-05C 脱敏合成快照），尚未接入实时宿主桥接。真实只读{' '}
-            <code>ServerRegistry</code> 数据接入将在后续阶段 FH-05E-02 完成。
-          </DemoNotice>
+          <InfoBanner tone="blue">
+            当前处于 <b>只读演示模式</b>，数据为合成样本，不会访问真实服务器。
+          </InfoBanner>
         ) : null}
 
-        <div className="fh-wb-grid-3">
-          <MetricTile
-            icon="servers"
-            tone="blue"
-            label="已授权"
-            value={servers.length}
-            unit="个目标"
-            detail={`${servers.length} 个 SSH 目标，均为只读`}
-          />
-          <MetricTile
-            icon="ok"
-            tone="green"
-            label="已取得日志"
-            value={okCount}
-            unit="个目标"
-            detail="1 个目标的输出已截断"
-          />
-          <MetricTile
-            icon="warn"
-            tone="amber"
-            label="未取得日志"
-            value={failCount}
-            unit="个目标"
-            detail="读取权限不足、策略拒绝、日志源缺失各 1 个"
-          />
-        </div>
-
-        <section className="fh-wb-panel">
-          <div className="fh-wb-toolbar">
-            <h2>服务器列表</h2>
-            <div className="fh-wb-right fh-wb-flex" style={{ flexWrap: 'wrap' }}>
-              <SegmentedControl<FilterGroup>
-                ariaLabel="按查询结果筛选"
-                value={group}
-                onChange={setGroup}
-                options={[
-                  { value: 'all', label: `全部 ${servers.length}` },
-                  { value: 'ok', label: `已取得 ${okCount}` },
-                  { value: 'missing', label: `未取得 ${failCount}` },
-                ]}
+        {serversState.phase === 'error' && serversState.error ? (
+          <section className="fh-wb-panel">
+            <ProblemPanel
+              code={serversState.error.code}
+              message={serversState.error.message}
+              onRetry={onRefresh}
+            />
+          </section>
+        ) : (
+          <>
+            <div className="fh-wb-grid-3">
+              <MetricTile
+                icon="servers"
+                tone="blue"
+                label="已授权"
+                value={counts.total}
+                unit="个目标"
+                detail={`已加载宿主授权只读目标（未检测 ${counts.untested} 个）`}
               />
-              <SearchInput
-                label="搜索服务器"
-                placeholder="搜索服务器名称或 ID"
-                value={query}
-                onChange={setQuery}
+              <MetricTile
+                icon="ok"
+                tone="green"
+                label="已检测"
+                value={counts.tested}
+                unit="个目标"
+                detail="仅统计本会话内实际执行过只读查询的目标"
+              />
+              <MetricTile
+                icon="warn"
+                tone="amber"
+                label="异常 / 受限"
+                value={counts.issue}
+                unit="个目标"
+                detail="含权限不足、策略拒绝、日志源缺失或连接失败"
               />
             </div>
-          </div>
 
-          <DataTable
-            columns={columns}
-            rows={filtered}
-            rowKey={(server) => server.id}
-            className="fh-wb-table-servers"
-            emptyContent={
-              <EmptyState
-                title="未找到匹配的服务器"
-                description="请调整搜索关键词或筛选条件。"
-                action={
-                  <Button
-                    onClick={() => {
-                      setGroup('all')
-                      setQuery('')
-                    }}
-                  >
-                    重置筛选
-                  </Button>
-                }
-              />
-            }
-          />
+            <section className="fh-wb-panel">
+              <div className="fh-wb-toolbar">
+                <h2>服务器列表</h2>
+                <div className="fh-wb-right fh-wb-flex" style={{ flexWrap: 'wrap' }}>
+                  <SegmentedControl<FilterGroup>
+                    ariaLabel="按检测结果筛选"
+                    value={group}
+                    onChange={setGroup}
+                    options={[
+                      { value: 'all', label: `全部 ${counts.total}` },
+                      { value: 'untested', label: `未检测 ${counts.untested}` },
+                      { value: 'ok', label: `正常 ${counts.ok}` },
+                      { value: 'issue', label: `异常 ${counts.issue}` },
+                    ]}
+                  />
+                  <SearchInput
+                    label="搜索服务器"
+                    placeholder="搜索服务器名称或 ID"
+                    value={query}
+                    onChange={setQuery}
+                  />
+                </div>
+              </div>
 
-          <div className="fh-wb-foot">
-            <Icon name="info" />
-            <span>结果仅反映日志查询情况，服务状态需单独核对。</span>
-            <span className="fh-wb-right">共 {filtered.length} 个目标</span>
-          </div>
-        </section>
+              {isLoading ? (
+                <SkeletonLines rows={5} />
+              ) : (
+                <DataTable
+                  columns={columns}
+                  rows={filtered}
+                  rowKey={(server) => server.id}
+                  className="fh-wb-table-servers"
+                  emptyContent={
+                    servers.length === 0 ? (
+                      <EmptyState
+                        icon="servers"
+                        title="尚未配置授权服务器"
+                        description="请在 DSH 插件配置中添加允许只读访问的 servers[] 目标，然后点击刷新。"
+                        action={<Button onClick={onRefresh}>刷新列表</Button>}
+                      />
+                    ) : (
+                      <EmptyState
+                        title="未找到匹配的服务器"
+                        description="请调整搜索关键词或筛选条件。"
+                        action={
+                          <Button
+                            onClick={() => {
+                              setGroup('all')
+                              setQuery('')
+                            }}
+                          >
+                            重置筛选
+                          </Button>
+                        }
+                      />
+                    )
+                  }
+                />
+              )}
+
+              <div className="fh-wb-foot">
+                <Icon name="info" />
+                <span>未检测目标不会推定健康或运行中；查询结果与服务运行状态需分别核对。</span>
+                <span className="fh-wb-right">共 {filtered.length} 个目标</span>
+              </div>
+            </section>
+          </>
+        )}
       </div>
     </>
   )

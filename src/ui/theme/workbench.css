@@ -1050,6 +1050,110 @@
   margin-top: 2px;
 }
 
+.fh-wb-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  border-radius: 8px;
+  padding: 11px 14px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--fh-sub);
+}
+
+.fh-wb-banner .fh-wb-icon {
+  margin-top: 2px;
+}
+
+.fh-wb-banner-blue {
+  background: var(--fh-soft);
+  border: 1px solid color-mix(in srgb, var(--fh-blue) 18%, transparent);
+}
+
+.fh-wb-banner-blue .fh-wb-icon {
+  color: var(--fh-blue);
+}
+
+.fh-wb-banner-amber {
+  background: color-mix(in srgb, var(--fh-amber) 9%, var(--fh-card));
+  border: 1px solid color-mix(in srgb, var(--fh-amber) 24%, transparent);
+}
+
+.fh-wb-banner-amber .fh-wb-icon {
+  color: var(--fh-amber);
+}
+
+.fh-wb-banner-red {
+  background: color-mix(in srgb, var(--fh-red) 9%, var(--fh-card));
+  border: 1px solid color-mix(in srgb, var(--fh-red) 24%, transparent);
+}
+
+.fh-wb-banner-red .fh-wb-icon {
+  color: var(--fh-red);
+}
+
+.fh-wb-skeleton-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 18px 22px;
+}
+
+.fh-wb-skeleton-line {
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--fh-line) 75%, var(--fh-card)) 25%,
+    color-mix(in srgb, var(--fh-line) 45%, var(--fh-card)) 50%,
+    color-mix(in srgb, var(--fh-line) 75%, var(--fh-card)) 75%
+  );
+  background-size: 200% 100%;
+  animation: fh-wb-shimmer 1.3s ease-in-out infinite;
+}
+
+.fh-wb-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.fh-wb-check-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--fh-line);
+  border-radius: var(--fh-radius-sm);
+  background: var(--fh-card);
+  color: var(--fh-sub);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.fh-wb-check-pill[data-checked="true"] {
+  border-color: var(--fh-blue);
+  background: var(--fh-soft);
+  color: var(--fh-blue);
+}
+
+.fh-wb-boundary-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 22px;
+  border-top: 1px solid var(--fh-line);
+  background: var(--fh-faint);
+  font-size: 12px;
+  color: var(--fh-sub);
+}
+
+@keyframes fh-wb-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
 .fh-wb-empty {
   display: flex;
   flex-direction: column;

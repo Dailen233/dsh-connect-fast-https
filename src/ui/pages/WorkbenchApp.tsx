@@ -1,7 +1,6 @@
 /**
  * Root host-agnostic workbench component assembling navigation, all 6 pages,
- * and scoped drawers. Completely free of DSH-specific imports so it can be
- * reused in future MCP Apps or standalone previews.
+ * and scoped drawers. Zero DSH imports and zero render-time data queries.
  */
 
 import type {
@@ -12,11 +11,11 @@ import type {
   WorkbenchThemePreference,
   WorkbenchTimezone,
 } from '../../contracts/workbench'
+import { formatSinceLabel } from '../utils/format'
 import { DetailList, SelectField } from '../components/Controls'
 import { DetailDrawer } from '../components/DetailDrawer'
 import { WorkbenchNav } from '../components/WorkbenchNav'
 import { useWorkbenchState } from '../hooks/useWorkbenchState'
-import { formatWindowRange } from '../../adapters/demo/demo-data'
 import { DiagnosisPage } from './DiagnosisPage'
 import { LogsPage } from './LogsPage'
 import { OverviewPage } from './OverviewPage'
@@ -32,7 +31,8 @@ export function WorkbenchApp({
   host: WorkbenchHostAdapter
 }) {
   const state = useWorkbenchState(port, host.hostTheme)
-  const activeLogResult = port.queryLogs(state.serverId, state.logKind, state.minutes)
+  const logSnap = state.activeLogSnapshot
+  const logSnapData = logSnap?.result.success ? logSnap.result.data : null
 
   return (
     <div
@@ -56,11 +56,12 @@ export function WorkbenchApp({
         <div className="fh-wb-wrap">
           {state.page === 'overview' ? (
             <OverviewPage
-              servers={state.servers}
               dataMode={port.dataMode}
+              serversState={state.serversState}
+              observations={state.observations}
               timezone={state.prefs.timezone}
-              snapshotMinute={port.snapshotMinute}
-              onNewPatrol={() => state.openNewPatrol()}
+              onRefresh={() => void state.refreshServers()}
+              onNewPatrol={() => state.navigate('patrol', 'overview')}
               onOpenDetail={(id) => state.openServerDetail(id, 'overview')}
               onOpenLogs={(id, kind) => state.openLogs(id, kind, 'overview')}
             />
@@ -69,17 +70,8 @@ export function WorkbenchApp({
               port={port}
               servers={state.servers}
               timezone={state.prefs.timezone}
-              selection={state.patrolSelection}
-              onChangeSelection={state.setPatrolSelection}
-              kind={state.patrolKind}
-              onChangeKind={state.setPatrolKind}
-              minutes={state.patrolMinutes}
-              onChangeMinutes={state.setPatrolMinutes}
-              job={state.patrolJob}
-              onStart={state.startPatrol}
-              onCancel={state.cancelPatrol}
-              onReset={state.resetPatrol}
-              onOpenLogs={(id, kind, mins) => state.openLogs(id, kind, 'patrol', mins)}
+              onRecordObservation={state.recordObservation}
+              onOpenLogs={(id, kind, since) => state.openLogs(id, kind, 'patrol', since)}
             />
           ) : state.page === 'logs' ? (
             <LogsPage
@@ -87,19 +79,15 @@ export function WorkbenchApp({
               servers={state.servers}
               serverId={state.serverId}
               onChangeServer={state.setServerId}
-              kind={state.logKind}
-              onChangeKind={state.setLogKind}
-              minutes={state.minutes}
-              onChangeMinutes={state.setMinutes}
+              logsIntent={state.logsIntent}
               timezone={state.prefs.timezone}
               previousPage={state.previousPage}
               onBack={() => state.navigate(state.previousPage ?? 'overview')}
               onOpenDetail={(id) => state.openServerDetail(id, 'logs')}
-              onOpenDiagnosis={(id) => {
-                state.setServerId(id)
-                state.navigate('diagnosis', 'logs')
-              }}
+              onOpenDiagnosis={(id) => state.openDiagnosis(id, 'logs')}
               onOpenScopeDrawer={() => state.setDrawer({ kind: 'scope' })}
+              onSnapshotChange={state.setActiveLogSnapshot}
+              onRecordObservation={state.recordObservation}
             />
           ) : state.page === 'diagnosis' ? (
             <DiagnosisPage
@@ -109,7 +97,8 @@ export function WorkbenchApp({
               onChangeServer={state.setServerId}
               timezone={state.prefs.timezone}
               onOpenDetail={(id) => state.openServerDetail(id, 'diagnosis')}
-              onOpenLogs={(id, kind) => state.openLogs(id, kind, 'diagnosis')}
+              onOpenLogs={(id, kind, since) => state.openLogs(id, kind, 'diagnosis', since)}
+              onRecordObservation={state.recordObservation}
             />
           ) : state.page === 'detail' ? (
             <ServerDetailPage
@@ -119,22 +108,21 @@ export function WorkbenchApp({
               onChangeServer={state.setServerId}
               timezone={state.prefs.timezone}
               onBackOverview={() => state.navigate('overview')}
-              onOpenDiagnosis={(id) => {
-                state.setServerId(id)
-                state.navigate('diagnosis', 'detail')
-              }}
+              onOpenDiagnosis={(id) => state.openDiagnosis(id, 'detail')}
               onOpenLogs={(id, kind) => state.openLogs(id, kind, 'detail')}
               onOpenSettings={(id) => state.openSettings(id)}
+              onRecordObservation={state.recordObservation}
             />
           ) : (
             <SettingsPage
+              port={port}
               servers={state.servers}
+              hostInfo={state.hostInfo}
               selectedId={state.selectedSettingsId}
               onSelect={state.setSelectedSettingsId}
-              probedIds={state.probedIds}
-              onProbe={state.runProbe}
               onOpenDetail={(id) => state.openServerDetail(id, 'settings')}
               onOpenPrefsDrawer={() => state.setDrawer({ kind: 'prefs' })}
+              onRecordObservation={state.recordObservation}
             />
           )}
         </div>
@@ -146,41 +134,40 @@ export function WorkbenchApp({
         onClose={() => state.setDrawer(null)}
       >
         {state.drawer?.kind === 'scope' ? (
-          <>
-            <h2>{state.serverId}</h2>
-            <DetailList
-              items={[
-                { label: '日志类型', value: state.logKind === 'error' ? '错误日志' : '访问日志' },
-                { label: '日期', value: port.snapshotDate },
-                {
-                  label: '时间范围',
-                  value: formatWindowRange(state.minutes, state.prefs.timezone),
-                },
-                { label: '已返回', value: `${activeLogResult.records.length} 条` },
-                {
-                  label: '时间覆盖',
-                  value: <span className="fh-wb-tone-amber">不完整</span>,
-                },
-                { label: '日志来源', value: '仅活动文件' },
-                {
-                  label: '输出截断',
-                  value: activeLogResult.outputTruncated
-                    ? `已截断 · ${activeLogResult.outputBytes ?? 0} B`
-                    : '未触发',
-                },
-                { label: '隐私处理', value: '已脱敏' },
-              ]}
-            />
-            <hr />
-            <h3>统计口径</h3>
-            <p>
-              统计仅覆盖当前演示样本。状态码、域名与搜索条件只影响明细列表，轮转文件未纳入查询。
-            </p>
-            <h3>版本说明</h3>
-            <p>
-              V1.7.1 混用 UTC 与本地偏移时间戳时可能漏记。单次日志查询无法独立确认远端版本。
-            </p>
-          </>
+          logSnap && logSnapData ? (
+            <>
+              <h2>{logSnap.params.server}</h2>
+              <DetailList
+                items={[
+                  { label: '日志类型', value: logSnap.params.action === 'error' ? '错误日志' : '访问日志' },
+                  { label: '请求窗口', value: formatSinceLabel(logSnap.params.since) },
+                  { label: '条数上限', value: String(logSnap.params.limit) },
+                  { label: '已返回', value: `${logSnapData.records.length} 条` },
+                  { label: 'source_state', value: logSnapData.source_state },
+                  { label: 'range_complete', value: String(logSnapData.range_complete) },
+                  { label: 'limit_truncated', value: String(logSnapData.limit_truncated) },
+                  { label: 'output_truncated', value: String(logSnapData.output_truncated) },
+                  { label: 'context_truncated', value: String(logSnapData.context_truncated) },
+                  { label: 'scan_truncated', value: String(logSnapData.scan_truncated) },
+                  { label: 'record_truncated', value: String(logSnapData.record_truncated) },
+                  { label: 'CLI 版本', value: logSnapData.cli_version ?? '—' },
+                ]}
+              />
+              <hr />
+              <h3>告警与边界说明</h3>
+              {logSnapData.warnings.length > 0 ? (
+                <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12.5, lineHeight: 1.7, color: 'var(--fh-sub)' }}>
+                  {logSnapData.warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p>仅活动日志文件参与扫描，轮转日志未纳入；统计与图表均仅基于当前返回记录。</p>
+              )}
+            </>
+          ) : (
+            <p>当前尚未取得日志查询快照，打开本抽屉不会发起额外请求。</p>
+          )
         ) : (
           <>
             <label className="fh-wb-pref-row">
@@ -235,14 +222,11 @@ export function WorkbenchApp({
               />
             </label>
 
-            <h3>数据与安全边界</h3>
+            <h3>隔离与安全说明</h3>
             <p>
-              当前工作台运行于 <b>只读演示模式</b>（FH-05E-01）。服务器名称、状态与日志样本源自
-              FH-05C 脱敏合成快照，未连接真实 Fast-Https 服务、SSH 或模型。
-            </p>
-            <p>
-              界面主题切换仅作用于 Fast-Https 工作台容器内部，不会修改 DSH 宿主或其他插件样式。
-              关闭或刷新页面后恢复默认设置。
+              当前工作台运行于{' '}
+              <b>{port.dataMode === 'live' ? '实时只读模式' : '只读演示模式'}</b>。主题与显示偏好仅作用于
+              Fast-Https 工作台容器内部，不会修改 DSH 宿主样式，也不会触发额外服务器查询。
             </p>
           </>
         )}
