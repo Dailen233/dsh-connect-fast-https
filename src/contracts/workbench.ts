@@ -123,6 +123,9 @@ export interface ServiceStatusData {
   pid?: number | null
   stale_pid?: boolean
   source?: string
+  version?: string | null
+  observed_at?: string | null
+  ports?: Array<{ port?: number; reachable?: boolean; [key: string]: unknown }>
   [key: string]: unknown
 }
 
@@ -164,18 +167,55 @@ export interface ConfigTestData {
 
 export interface ConfigShowData {
   source?: string
+  config_file?: string
+  files?: string[]
+  config?: Record<string, unknown>
   sites?: unknown[]
+  redacted?: boolean
+  projection_mode?: 'sanitized-structured' | string
+  [key: string]: unknown
+}
+
+export interface SiteLocationItem {
+  url?: string
+  path?: string
+  type?: string
+  root?: string
+  proxy_pass?: string
+  upstream?: string
+  target?: string
+  index?: string[]
   [key: string]: unknown
 }
 
 export interface SiteItem {
   name?: string
   server_name?: string
-  listen?: string | number
+  listen?: string | number | Array<string | number>
   port?: number
   enabled?: boolean
   tls?: boolean
+  ssl?: boolean
   file?: string
+  locations?: Array<string | SiteLocationItem>
+  [key: string]: unknown
+}
+
+export interface SiteDetailData {
+  name?: string
+  source?: string
+  merged?: boolean
+  redacted?: boolean
+  server?: {
+    listen?: string | number | Array<string | number>
+    server_name?: string | string[]
+    enabled?: boolean
+    tls?: boolean | Record<string, unknown>
+    ssl?: boolean | Record<string, unknown>
+    location?: SiteLocationItem[]
+    locations?: Array<string | SiteLocationItem>
+    [key: string]: unknown
+  }
   [key: string]: unknown
 }
 
@@ -188,7 +228,11 @@ export interface SiteListData {
 export interface CertItem {
   domain?: string
   domains?: string[]
+  san?: string[]
+  subject?: string
+  serial?: string
   status?: string
+  not_before?: string
   expires_at?: string
   not_after?: string
   days_left?: number
@@ -197,8 +241,17 @@ export interface CertItem {
 }
 
 export interface CertListData {
+  renew_before_days?: number
   certs?: CertItem[]
   certificates?: CertItem[]
+  redacted?: boolean
+  [key: string]: unknown
+}
+
+export interface CertCheckDetail {
+  checked?: boolean
+  ok?: boolean
+  message?: string
   [key: string]: unknown
 }
 
@@ -207,9 +260,77 @@ export interface CertCheckData {
   passed?: boolean
   valid?: boolean
   status?: string
+  issuer?: string
+  not_before?: string
   expires_at?: string
+  not_after?: string
   days_left?: number
+  checks?: Record<string, CertCheckDetail | boolean | unknown>
+  redacted?: boolean
   [key: string]: unknown
+}
+
+export type ServerDetailTab = 'metrics' | 'sites' | 'certs' | 'config'
+
+export type DiagnosisCheckKey =
+  | 'service'
+  | 'runtime'
+  | 'config'
+  | 'accessLogs'
+  | 'errorLogs'
+  | 'sites'
+  | 'certs'
+
+export type AccessLogOutcome =
+  | 'unchecked'
+  | 'scanned'
+  | 'empty'
+  | 'missing'
+  | 'unknown'
+  | 'truncated_empty'
+  | 'anomalous_empty'
+  | 'denied'
+  | 'error'
+
+export type LogCoverageState = 'unchecked' | 'complete' | 'incomplete' | 'unavailable'
+
+export interface DiagnosisTimelineItem {
+  id: string
+  time: string
+  kind: LogKind
+  title: string
+  host: string
+  badge: string
+  tone: StatusTone
+  clueNote: string
+}
+
+export interface DiagnosisFactItem {
+  label: string
+  value: string
+  tone: StatusTone
+}
+
+export interface DiagnosisIssueItem {
+  dimension: string
+  code: string
+  message: string
+}
+
+export interface DiagnosisBundle {
+  serverId: string
+  since: LogSince
+  completedAt: string
+  checkedKeys: DiagnosisCheckKey[]
+  facts: DiagnosisFactItem[]
+  denials: DiagnosisIssueItem[]
+  failures: DiagnosisIssueItem[]
+  gaps: string[]
+  timeline: DiagnosisTimelineItem[]
+  accessLogOutcome: AccessLogOutcome
+  error502Count: number | null
+  upstreamErrorCount: number | null
+  logCoverage: LogCoverageState
 }
 
 export interface LogQueryParams {
@@ -327,6 +448,7 @@ export interface WorkbenchDataPort {
   getConfigTest(serverId: string, signal?: AbortSignal): Promise<OperationResult<ConfigTestData>>
   getConfigShow(serverId: string, signal?: AbortSignal): Promise<OperationResult<ConfigShowData>>
   getSiteList(serverId: string, signal?: AbortSignal): Promise<OperationResult<SiteListData>>
+  getSiteShow(serverId: string, name: string, signal?: AbortSignal): Promise<OperationResult<SiteDetailData>>
   getCertList(serverId: string, signal?: AbortSignal): Promise<OperationResult<CertListData>>
   checkCert(serverId: string, domain: string, signal?: AbortSignal): Promise<OperationResult<CertCheckData>>
 }

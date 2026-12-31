@@ -295,12 +295,38 @@ export function createDshLiveDataPort(
       return invokeSingleTarget('site/list', serverId, { server: serverId }, signal)
     },
 
+    getSiteShow(serverId, name, signal) {
+      const trimmedName = typeof name === 'string' ? name.trim() : ''
+      if (!trimmedName) {
+        return Promise.resolve({
+          success: false,
+          serverId,
+          data: null,
+          error: { code: 'INVALID_ARGUMENT', message: 'site name is required' },
+          untrusted: true,
+          observedAt: nowIso(),
+        })
+      }
+      return invokeSingleTarget('site/show', serverId, { server: serverId, name: trimmedName }, signal)
+    },
+
     getCertList(serverId, signal) {
       return invokeSingleTarget('cert/list', serverId, { server: serverId }, signal)
     },
 
     checkCert(serverId, domain, signal) {
-      return invokeSingleTarget('cert/check', serverId, { server: serverId, domain }, signal)
+      const trimmedDomain = typeof domain === 'string' ? domain.trim() : ''
+      if (!trimmedDomain) {
+        return Promise.resolve({
+          success: false,
+          serverId,
+          data: null,
+          error: { code: 'INVALID_ARGUMENT', message: 'domain is required for cert check' },
+          untrusted: true,
+          observedAt: nowIso(),
+        })
+      }
+      return invokeSingleTarget('cert/check', serverId, { server: serverId, domain: trimmedDomain }, signal)
     },
   }
 }

@@ -152,6 +152,16 @@ export function createDemoDataPort(): WorkbenchDataPort {
       return wrapOk(serverId, { sites: [{ name: 'demo-site', server_name: 'demo.local', port: 18089, enabled: true }] })
     },
 
+    async getSiteShow(serverId, name, signal) {
+      throwIfAborted(signal)
+      return wrapOk(serverId, {
+        name,
+        source: 'demo',
+        merged: false,
+        server: { listen: [18089], server_name: 'demo.local', enabled: true, location: [] },
+      })
+    },
+
     async getCertList(serverId, signal) {
       throwIfAborted(signal)
       return wrapOk(serverId, { certs: [] })

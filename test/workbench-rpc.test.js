@@ -242,3 +242,146 @@ test('WBRPC-06 attachWorkbenchRpc mounts via ctx.inject and safely skips strippe
   assert.equal(registeredChannel, WORKBENCH_RPC_CHANNEL)
   assert.equal(disposed, true)
 })
+
+test('WBRPC-07 config/show applies defense-in-depth sanitized projection', async () => {
+  const synthSecret = ['SYNTH', 'WB', 'API', 'KEY'].join('_')
+  const { registry } = makeRegistry({
+    respond: () => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        command: 'config.show',
+        request_id: null,
+        data: {
+          source: 'disk',
+          config_file: '/etc/fast-https/fast-https.json',
+          files: ['/etc/fast-https/fast-https.json', '/home/lab/.ssh/id_ed25519'],
+          config: {
+            log_root: '/var/log/fast-https',
+            waf: { mode: 'monitor' },
+            api_token: synthSecret,
+            ssl_key_file: '/etc/fast-https/cert/site.key',
+            nested: {
+              cert_key_path: '/etc/fast-https/cert/priv.key',
+              note: `Authorization: Bearer ${synthSecret}`,
+            },
+          },
+          sites: [
+            {
+              name: 'lab-site',
+              server: {
+                server_name: 'lab.local',
+                listen: [18081],
+                private_key: '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----',
+                key_path: '/etc/fast-https/cert/lab.key',
+              },
+            },
+          ],
+          extra_raw: 'should-not-pass-through',
+        },
+        warnings: [],
+      }),
+    }),
+  })
+  const handler = createWorkbenchRpcHandler(registry)
+  const res = await handler('config/show', { server: 'ssh-alpha' }, undefined, ownerPeer)
+  assert.equal(res.ok, true)
+  assert.equal(res.value.success, true)
+  const data = res.value.data
+  assert.equal(data.projection_mode, 'sanitized-structured')
+  assert.equal(data.redacted, true)
+  assert.equal(Object.hasOwn(data, 'extra_raw'), false)
+  assert.equal(Object.hasOwn(data.config, 'api_token'), false)
+  assert.equal(Object.hasOwn(data.config, 'ssl_key_file'), false)
+  assert.equal(Object.hasOwn(data.config.nested, 'cert_key_path'), false)
+  assert.equal(Object.hasOwn(data.sites[0].server, 'private_key'), false)
+  assert.equal(Object.hasOwn(data.sites[0].server, 'key_path'), false)
+  const json = JSON.stringify(data)
+  assert.doesNotMatch(json, new RegExp(synthSecret))
+  assert.doesNotMatch(json, /id_ed25519|site\.key|priv\.key|lab\.key|BEGIN PRIVATE KEY/)
+  assert.equal(data.files[1], '[redacted-path]')
+  assert.equal(data.config.waf.mode, 'monitor')
+})
+
+test('WBRPC-08 site/show, cert/list, and cert/check strip key material and sensitive paths', async () => {
+  const synthPem = 'SYNTH_PRIVATE_BODY_999'
+  const replies = [
+    {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        command: 'site.show',
+        request_id: null,
+        data: {
+          name: 'lab-site',
+          source: '/etc/fast-https/conf.d/lab-site.json',
+          merged: false,
+          server: {
+            listen: [443],
+            server_name: 'tls.example',
+            tls: true,
+            ssl_key: '/etc/fast-https/cert/tls.key',
+            location: [{ url: '/', type: 'proxy', proxy_pass: 'http://127.0.0.1:8080' }],
+          },
+        },
+        warnings: [],
+      }),
+    },
+    {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        command: 'cert.list',
+        request_id: null,
+        data: {
+          renew_before_days: 30,
+          certificates: [
+            {
+              domain: 'tls.example',
+              issuer: "Let's Encrypt",
+              key_pem: `-----BEGIN PRIVATE KEY-----\n${synthPem}\n-----END PRIVATE KEY-----`,
+              key_file: '/etc/fast-https/cert/tls.key',
+              days_left: 42,
+            },
+          ],
+        },
+        warnings: [],
+      }),
+    },
+    {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        command: 'cert.check',
+        request_id: null,
+        data: {
+          domain: 'tls.example',
+          passed: true,
+          status: 'valid',
+          private_key_path: '/etc/fast-https/cert/tls.key',
+        },
+        warnings: [],
+      }),
+    },
+  ]
+  let idx = 0
+  const { registry } = makeRegistry({ respond: () => replies[idx++] })
+  const handler = createWorkbenchRpcHandler(registry)
+
+  const siteRes = await handler('site/show', { server: 'ssh-alpha', name: 'lab-site' }, undefined, ownerPeer)
+  assert.equal(siteRes.ok, true)
+  assert.equal(Object.hasOwn(siteRes.value.data.server, 'ssl_key'), false)
+  assert.equal(siteRes.value.data.redacted, true)
+  assert.equal(siteRes.value.data.server.location[0].type, 'proxy')
+
+  const certRes = await handler('cert/list', { server: 'ssh-alpha' }, undefined, ownerPeer)
+  assert.equal(certRes.ok, true)
+  assert.equal(Object.hasOwn(certRes.value.data.certificates[0], 'key_pem'), false)
+  assert.equal(Object.hasOwn(certRes.value.data.certificates[0], 'key_file'), false)
+  assert.doesNotMatch(JSON.stringify(certRes), new RegExp(synthPem))
+
+  const checkRes = await handler('cert/check', { server: 'ssh-alpha', domain: 'tls.example' }, undefined, ownerPeer)
+  assert.equal(checkRes.ok, true)
+  assert.equal(Object.hasOwn(checkRes.value.data, 'private_key_path'), false)
+  assert.equal(checkRes.value.data.passed, true)
+})

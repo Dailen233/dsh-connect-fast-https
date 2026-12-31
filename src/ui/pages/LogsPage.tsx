@@ -25,19 +25,24 @@ import {
 } from '../../contracts/workbench'
 import type { LogsNavIntent } from '../hooks/useWorkbenchState'
 import {
+  classifyErrorType,
   describeError,
   formatBytes,
   formatSinceLabel,
   formatTimestamp,
   formatTimezoneLabel,
+  getHttpStatusClass,
   getRecordBadgeValue,
   getRecordHost,
   getRecordText,
   getRecordTime,
   hasAnyLogTruncation,
   isHostRedacted,
+  parseTimestampMs,
+  type ErrorTypeKey,
 } from '../utils/format'
-import { Button, DetailList, SearchInput, SelectField } from '../components/Controls'
+import { Button, DetailList, SearchInput, SelectField, TruncatedText } from '../components/Controls'
+import { LogsCharts, type TimeBucketSelection } from '../components/LogsCharts'
 import { Icon } from '../components/Icons'
 import { PageHeader } from '../components/PageHeader'
 import {
@@ -119,6 +124,9 @@ export function LogsPage({
   const [localStatus, setLocalStatus] = useState<string>('')
   const [localHost, setLocalHost] = useState<string>('')
   const [localSearch, setLocalSearch] = useState<string>('')
+  const [localErrorType, setLocalErrorType] = useState<ErrorTypeKey | ''>('')
+  const [localLevel, setLocalLevel] = useState<string>('')
+  const [selectedBucket, setSelectedBucket] = useState<TimeBucketSelection | null>(null)
   const [asc, setAsc] = useState<boolean>(false)
   const [selectedIndex, setSelectedIndex] = useState<number>(0)
 
@@ -130,6 +138,9 @@ export function LogsPage({
     setLocalStatus('')
     setLocalHost('')
     setLocalSearch('')
+    setLocalErrorType('')
+    setLocalLevel('')
+    setSelectedBucket(null)
     setAsc(false)
     setSelectedIndex(0)
   }, [])
@@ -361,12 +372,22 @@ export function LogsPage({
         const host = getRecordHost(record).toLowerCase()
         if (localHost && host !== localHost) return false
         if (localStatus) {
-          const val = record.status
-          if (localStatus === '5xx') {
-            if (typeof val !== 'number' || val < 500) return false
-          } else if (String(val) !== localStatus) {
+          if (localStatus === '2xx' || localStatus === '3xx' || localStatus === '4xx' || localStatus === '5xx') {
+            if (getHttpStatusClass(record.status) !== localStatus) return false
+          } else if (String(record.status) !== localStatus) {
             return false
           }
+        }
+        if (localLevel) {
+          const lvl = typeof record.level === 'string' && record.level.trim() ? record.level.trim().toUpperCase() : 'ERROR'
+          if (lvl !== localLevel) return false
+        }
+        if (localErrorType) {
+          if (classifyErrorType(record).key !== localErrorType) return false
+        }
+        if (selectedBucket) {
+          const ms = parseTimestampMs(getRecordTime(record))
+          if (ms === null || ms < selectedBucket.startMs || ms >= selectedBucket.endMs) return false
         }
         if (q) {
           const text = getRecordText(record, activeData?.action ?? kind).toLowerCase()
@@ -375,7 +396,7 @@ export function LogsPage({
         return true
       })
     return asc ? [...list].reverse() : list
-  }, [activeData?.action, asc, kind, localHost, localSearch, localStatus, records])
+  }, [activeData?.action, asc, kind, localErrorType, localHost, localLevel, localSearch, localStatus, records, selectedBucket])
 
   const selectedEntry =
     indexedFiltered.find((item) => item.rawIdx === selectedIndex) ?? indexedFiltered[0]
@@ -738,129 +759,18 @@ export function LogsPage({
                   </InfoBanner>
                 </div>
               ) : null}
-              <div className="fh-wb-summary-logs">
-                <div className="fh-wb-metric">
-                  <div className="fh-wb-metric-caption">
-                    <Icon name="log" />
-                    <span>{activeData.action === 'error' ? '错误记录' : '访问记录'}</span>
-                  </div>
-                  <div className="fh-wb-value">
-                    {records.length}
-                    <small>条</small>
-                  </div>
-                </div>
-                {activeData.action === 'error' ? (
-                  <>
-                    <div className="fh-wb-metric">
-                      <div className="fh-wb-metric-caption">
-                        <Icon name="clock" />
-                        <span>超时类</span>
-                      </div>
-                      <div className="fh-wb-value fh-wb-tone-red">
-                        {
-                          records.filter((r) =>
-                            getRecordText(r, 'error').toLowerCase().includes('timeout'),
-                          ).length
-                        }
-                        <small>条</small>
-                      </div>
-                    </div>
-                    <div className="fh-wb-metric">
-                      <div className="fh-wb-metric-caption">
-                        <Icon name="block" />
-                        <span>连接重置</span>
-                      </div>
-                      <div className="fh-wb-value fh-wb-tone-amber">
-                        {
-                          records.filter((r) =>
-                            getRecordText(r, 'error').toLowerCase().includes('reset'),
-                          ).length
-                        }
-                        <small>条</small>
-                      </div>
-                    </div>
-                    <div className="fh-wb-metric">
-                      <div className="fh-wb-metric-caption">
-                        <span>涉及主机（样本）</span>
-                      </div>
-                      <div className="fh-wb-row" style={{ marginTop: 8, gap: 6 }}>
-                        {Array.from(new Set(records.map(getRecordHost)))
-                          .slice(0, 4)
-                          .map((h) => (
-                            <Tag key={h}>{h}</Tag>
-                          ))}
-                      </div>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div className="fh-wb-metric">
-                      <div className="fh-wb-metric-caption">
-                        <Icon name="warn" />
-                        <span>5xx 请求</span>
-                      </div>
-                      <div className="fh-wb-value">
-                        {
-                          records.filter((r) => typeof r.status === 'number' && r.status >= 500)
-                            .length
-                        }
-                        <small>条</small>
-                      </div>
-                    </div>
-                    <div className="fh-wb-metric">
-                      <div className="fh-wb-metric-caption">
-                        <Icon name="cross" />
-                        <span>502 请求</span>
-                      </div>
-                      <div className="fh-wb-value fh-wb-tone-red">
-                        {records.filter((r) => r.status === 502).length}
-                        <small>条</small>
-                      </div>
-                    </div>
-                    <div className="fh-wb-metric">
-                      <div className="fh-wb-metric-caption">
-                        <span>状态码分布</span>
-                        <small className="fh-wb-right">仅当前返回样本</small>
-                      </div>
-                      <div className="fh-wb-dist-bar">
-                        {distribution.map((item) => (
-                          <button
-                            key={item.code}
-                            type="button"
-                            className="fh-wb-dist-seg"
-                            title={`筛选 ${item.code} · ${item.count} 条`}
-                            style={{ flex: item.count, background: item.color }}
-                            onClick={() =>
-                              setLocalStatus((prev) => (prev === item.code ? '' : item.code))
-                            }
-                          />
-                        ))}
-                      </div>
-                      <div className="fh-wb-legend">
-                        {distribution.slice(0, 6).map((item) => (
-                          <button
-                            key={item.code}
-                            type="button"
-                            className="fh-wb-swatch"
-                            data-active={localStatus === item.code ? 'true' : undefined}
-                            onClick={() =>
-                              setLocalStatus((prev) => (prev === item.code ? '' : item.code))
-                            }
-                          >
-                            <span
-                              className="fh-wb-swatch-box"
-                              style={{ background: item.color }}
-                            />
-                            <span>
-                              {item.code} <b>× {item.count}</b>
-                            </span>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </>
-                )}
-              </div>
+              <LogsCharts
+                data={activeData}
+                timezone={timezone}
+                localStatus={localStatus}
+                onSelectLocalStatus={setLocalStatus}
+                selectedErrorType={localErrorType}
+                onSelectErrorType={setLocalErrorType}
+                selectedLevel={localLevel}
+                onSelectLevel={setLocalLevel}
+                selectedBucket={selectedBucket}
+                onSelectBucket={setSelectedBucket}
+              />
 
               {activeData.limit_truncated ||
               activeData.context_truncated ||
@@ -936,6 +846,8 @@ export function LogsPage({
                       onChange={setLocalStatus}
                       options={[
                         { value: '', label: '全部状态码' },
+                        { value: '2xx', label: '2xx' },
+                        { value: '4xx', label: '4xx' },
                         { value: '5xx', label: '5xx' },
                         ...distribution.map((d) => ({ value: d.code, label: d.code })),
                       ]}
@@ -1004,7 +916,11 @@ export function LogsPage({
                                 </td>
                               ) : null}
                               <td className="fh-wb-mono">
-                                {getRecordText(record, activeData.action)}
+                                <TruncatedText
+                                  text={getRecordText(record, activeData.action)}
+                                  maxLength={52}
+                                  mono
+                                />
                               </td>
                               <td className="fh-wb-optional">
                                 {isHostRedacted(host) ? (

@@ -62,7 +62,7 @@ export function WorkbenchApp({
               timezone={state.prefs.timezone}
               onRefresh={() => void state.refreshServers()}
               onNewPatrol={() => state.navigate('patrol', 'overview')}
-              onOpenDetail={(id) => state.openServerDetail(id, 'overview')}
+              onOpenDetail={(id, tab) => state.openServerDetail(id, 'overview', tab)}
               onOpenLogs={(id, kind) => state.openLogs(id, kind, 'overview')}
             />
           ) : state.page === 'patrol' ? (
@@ -112,6 +112,8 @@ export function WorkbenchApp({
               serverId={state.serverId}
               onChangeServer={state.setServerId}
               timezone={state.prefs.timezone}
+              savedBundle={state.diagnosisBundles[state.serverId] ?? null}
+              onSaveBundle={state.recordDiagnosisBundle}
               onOpenDetail={(id) => state.openServerDetail(id, 'diagnosis')}
               onOpenLogs={(id, kind, since) => state.openLogs(id, kind, 'diagnosis', since)}
               onRecordObservation={state.recordObservation}
@@ -122,6 +124,8 @@ export function WorkbenchApp({
               servers={state.servers}
               serverId={state.serverId}
               onChangeServer={state.setServerId}
+              activeTab={state.detailTab}
+              onChangeTab={state.setDetailTab}
               timezone={state.prefs.timezone}
               onBackOverview={() => state.navigate('overview')}
               onOpenDiagnosis={(id) => state.openDiagnosis(id, 'detail')}

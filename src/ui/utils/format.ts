@@ -3,7 +3,7 @@
  * Extracted out of the demo adapter so live and demo modes share exact UI copy.
  */
 
-import type { LogRecord, LogSince, StatusTone, WorkbenchTimezone } from '../../contracts/workbench'
+import type { CertItem, LogRecord, LogSince, StatusTone, WorkbenchTimezone } from '../../contracts/workbench'
 
 export interface ErrorPresentation {
   title: string
@@ -247,4 +247,123 @@ export function isPolicyOrPermissionError(code: string | undefined): boolean {
     code === 'FORBIDDEN' ||
     code === 'SERVER_UNAVAILABLE'
   )
+}
+
+export function formatDuration(seconds: number | undefined | null): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) {
+    return '未获取'
+  }
+  const total = Math.floor(seconds)
+  const days = Math.floor(total / 86400)
+  const hours = Math.floor((total % 86400) / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  const secs = total % 60
+  const parts: string[] = []
+  if (days > 0) parts.push(`${days} 天`)
+  if (hours > 0 || days > 0) parts.push(`${hours} 小时`)
+  if (minutes > 0 || hours > 0 || days > 0) parts.push(`${minutes} 分钟`)
+  if (days === 0 && hours === 0) parts.push(`${secs} 秒`)
+  return parts.join(' ')
+}
+
+export type CertStatusKind = 'expired' | 'expiring' | 'valid' | 'unknown'
+
+export interface CertComputedMeta {
+  kind: CertStatusKind
+  label: string
+  tone: StatusTone
+  daysLeft: number | null
+  expiryRaw: string | null
+  primaryDomain: string
+}
+
+export function computeCertMeta(cert: CertItem, renewBeforeDays = 30, nowMs = Date.now()): CertComputedMeta {
+  const primaryDomain =
+    typeof cert.domain === 'string' && cert.domain.trim().length > 0
+      ? cert.domain.trim()
+      : Array.isArray(cert.domains) && typeof cert.domains[0] === 'string' && cert.domains[0].trim().length > 0
+        ? cert.domains[0].trim()
+        : Array.isArray(cert.san) && typeof cert.san[0] === 'string' && cert.san[0].trim().length > 0
+          ? cert.san[0].trim()
+          : '—'
+
+  const expiryRaw =
+    typeof cert.expires_at === 'string' && cert.expires_at.trim().length > 0
+      ? cert.expires_at.trim()
+      : typeof cert.not_after === 'string' && cert.not_after.trim().length > 0
+        ? cert.not_after.trim()
+        : null
+
+  let daysLeft: number | null = null
+  if (typeof cert.days_left === 'number' && Number.isFinite(cert.days_left)) {
+    daysLeft = Math.floor(cert.days_left)
+  } else if (expiryRaw) {
+    const expiryMs = parseTimestampMs(expiryRaw)
+    if (expiryMs !== null) {
+      daysLeft = Math.floor((expiryMs - nowMs) / 86_400_000)
+    }
+  }
+
+  const rawStatus = typeof cert.status === 'string' ? cert.status.trim().toLowerCase() : ''
+  const threshold = Number.isFinite(renewBeforeDays) && renewBeforeDays > 0 ? renewBeforeDays : 30
+
+  if (daysLeft !== null) {
+    if (daysLeft < 0 || rawStatus === 'expired') {
+      return { kind: 'expired', label: '已过期', tone: 'red', daysLeft, expiryRaw, primaryDomain }
+    }
+    if (daysLeft <= threshold || rawStatus === 'expiring' || rawStatus === 'expiring_soon') {
+      return { kind: 'expiring', label: '即将到期', tone: 'amber', daysLeft, expiryRaw, primaryDomain }
+    }
+    if (rawStatus === 'invalid' || rawStatus === 'unreadable' || rawStatus === 'error') {
+      return { kind: 'unknown', label: `未知 (${rawStatus})`, tone: 'amber', daysLeft, expiryRaw, primaryDomain }
+    }
+    return { kind: 'valid', label: '有效', tone: 'green', daysLeft, expiryRaw, primaryDomain }
+  }
+
+  if (rawStatus === 'expired') {
+    return { kind: 'expired', label: '已过期', tone: 'red', daysLeft: null, expiryRaw, primaryDomain }
+  }
+  if (rawStatus === 'expiring' || rawStatus === 'expiring_soon') {
+    return { kind: 'expiring', label: '即将到期', tone: 'amber', daysLeft: null, expiryRaw, primaryDomain }
+  }
+  if (rawStatus === 'valid' || rawStatus === 'ok') {
+    return { kind: 'valid', label: '有效', tone: 'green', daysLeft: null, expiryRaw, primaryDomain }
+  }
+  return { kind: 'unknown', label: '未知', tone: 'dim', daysLeft: null, expiryRaw, primaryDomain }
+}
+
+export type ErrorTypeKey = 'timeout' | 'reset' | 'tls' | 'dns' | 'refused' | 'other'
+
+export function classifyErrorType(record: LogRecord): { key: ErrorTypeKey; label: string } {
+  const raw = `${typeof record.message === 'string' ? record.message : ''} ${typeof record.reason === 'string' ? record.reason : ''} ${typeof record.rule === 'string' ? record.rule : ''}`.toLowerCase()
+  if (/timeout|timed out|deadline/.test(raw)) return { key: 'timeout', label: '超时' }
+  if (/reset|eof|broken pipe/.test(raw)) return { key: 'reset', label: '连接重置' }
+  if (/tls|ssl|handshake|certificate|x509/.test(raw)) return { key: 'tls', label: 'TLS/证书' }
+  if (/dns|resolve|lookup|nxdomain/.test(raw)) return { key: 'dns', label: 'DNS 解析' }
+  if (/refused|unreachable/.test(raw)) return { key: 'refused', label: '连接拒绝' }
+  return { key: 'other', label: '其他错误' }
+}
+
+export type HttpStatusClass = '2xx' | '3xx' | '4xx' | '5xx' | 'other'
+
+export function getHttpStatusClass(status: unknown): HttpStatusClass {
+  const code = typeof status === 'number' ? status : Number(status)
+  if (!Number.isFinite(code)) return 'other'
+  if (code >= 200 && code < 300) return '2xx'
+  if (code >= 300 && code < 400) return '3xx'
+  if (code >= 400 && code < 500) return '4xx'
+  if (code >= 500 && code < 600) return '5xx'
+  return 'other'
+}
+
+export function formatBucketLabel(ms: number, timezone: WorkbenchTimezone, spanMs: number): string {
+  const timeZone = timezone === 'utc' ? 'UTC' : 'Asia/Shanghai'
+  const showDate = spanMs > 86_400_000
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone,
+    hour12: false,
+    ...(showDate ? { month: '2-digit', day: '2-digit' } : {}),
+    hour: '2-digit',
+    minute: '2-digit',
+  }).format(new Date(ms))
 }

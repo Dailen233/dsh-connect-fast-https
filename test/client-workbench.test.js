@@ -307,7 +307,7 @@ test('CLIENT-06 all six pages render cleanly in live mode without demo data blee
       patrol: renderToStaticMarkup(<PatrolPage port={port} servers={servers} timezone="cst" selection={new Set()} onSelectionChange={noop} kind="access" onKindChange={noop} since="30m" onSinceChange={noop} limit={50} onLimitChange={noop} concurrency={2} onConcurrencyChange={noop} run={null} onRunChange={noop} abortRef={{ current: null }} runIdRef={{ current: 0 }} onRecordObservation={noop} onOpenPatrolResult={noop} />),
       logs: renderToStaticMarkup(<LogsPage port={port} servers={servers} serverId="live-a" onChangeServer={noop} logsIntent={null} onConsumeLogsIntent={noop} activeLogSnapshot={null} timezone="cst" previousPage={null} onBack={noop} onOpenDetail={noop} onOpenDiagnosis={noop} onOpenScopeDrawer={noop} onSnapshotChange={noop} onRecordObservation={noop} />),
       diagnosis: renderToStaticMarkup(<DiagnosisPage port={port} servers={servers} serverId="live-a" onChangeServer={noop} timezone="cst" onOpenDetail={noop} onOpenLogs={noop} onRecordObservation={noop} />),
-      detail: renderToStaticMarkup(<ServerDetailPage port={port} servers={servers} serverId="live-a" onChangeServer={noop} timezone="cst" onBackOverview={noop} onOpenDiagnosis={noop} onOpenLogs={noop} onOpenSettings={noop} onRecordObservation={noop} />),
+      detail: renderToStaticMarkup(<ServerDetailPage port={port} servers={servers} serverId="live-a" onChangeServer={noop} activeTab="metrics" onChangeTab={noop} timezone="cst" onBackOverview={noop} onOpenDiagnosis={noop} onOpenLogs={noop} onOpenSettings={noop} onRecordObservation={noop} />),
       settings: renderToStaticMarkup(<SettingsPage port={port} servers={servers} hostInfo={hostInfo} selectedId="live-a" onSelect={noop} onOpenDetail={noop} onOpenPrefsDrawer={noop} onRecordObservation={noop} />),
     }
   `)
@@ -404,9 +404,9 @@ test('CLIENT-07 aligns official V1.7.1 runtime.status fields and logs truncation
     const servers = [{ id: 'live-a', label: 'Node A', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } }]
     const noop = () => {}
     export const html = renderToStaticMarkup(
-      <ServerDetailPage port={createDshLiveDataPort(() => undefined)} servers={servers} serverId="live-a" onChangeServer={noop} timezone="cst" onBackOverview={noop} onOpenDiagnosis={noop} onOpenLogs={noop} onOpenSettings={noop} onRecordObservation={noop} />
+      <ServerDetailPage port={createDshLiveDataPort(() => undefined)} servers={servers} serverId="live-a" onChangeServer={noop} activeTab="metrics" onChangeTab={noop} timezone="cst" onBackOverview={noop} onOpenDiagnosis={noop} onOpenLogs={noop} onOpenSettings={noop} onRecordObservation={noop} />
     )
-  `, ['metrics', detailStates])
+  `, [detailStates])
 
   assert.match(detailMod.html, /running/)
   assert.doesNotMatch(detailMod.html, /运行时快照[^<]*unknown/)
@@ -597,16 +597,19 @@ async function createInteractiveHarness(entryContents) {
     if (node.type === React.Fragment) {
       return renderNode(node.props?.children, `${path}.F`, nextMounted)
     }
-    if (typeof node.type === 'function') {
-      const key = node.key != null ? String(node.key) : node.type.name || 'Anon'
+    if (typeof node.type === 'function' || (typeof node.type === 'object' && node.type !== null && node.type.$$typeof === Symbol.for('react.forward_ref'))) {
+      const renderFn = typeof node.type === 'function' ? node.type : node.type.render
+      const key = node.key != null ? String(node.key) : renderFn.name || 'Anon'
       const compPath = `${path}/${key}`
       nextMounted.add(compPath)
-      const inst = getInstance(compPath, node.type)
+      const inst = getInstance(compPath, renderFn)
       const prevActive = activeInstance
       activeInstance = inst
       let output
       try {
-        output = node.type(node.props || {})
+        output = typeof node.type === 'function'
+          ? node.type(node.props || {})
+          : node.type.render(node.props || {}, node.props?.ref ?? null)
       } finally {
         activeInstance = prevActive
       }
@@ -1099,8 +1102,8 @@ test('CLIENT-12 one-shot LogsNavIntent is never re-consumed after leaving and re
   `)
   await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
 
-  // Click table row action "日志中心" (creates one-shot query intent)
-  await h.click(h.findAllButtons('日志中心').find((b) => !b.props.className?.includes('nav')))
+  // Click table row action "日志" (creates one-shot query intent)
+  await h.click(h.findAllButtons('日志').find((b) => b.props.className?.includes('link')))
   assert.equal(queryCalls, 1)
   assert.match(h.text(), /\/once/)
 
@@ -1344,4 +1347,274 @@ test('CLIENT-14 distinguishes scanned+0 truncated/anomalous from empty, unknown,
     }
     assert.match(dt, tc.expectCov, `${tc.id} coverage mismatch`)
   }
+})
+
+test('CLIENT-15 site detail drawer fetches on demand, caches hits, and never prefetches rows', async () => {
+  const servers = [{ id: 's-site', label: 'Site Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } }]
+  let showCalls = 0
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: { pluginName: 'p', pluginVersion: '0.0.1', nodeVersion: 'v24', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 } } },
+    async probeServer(id) { return { success: true, serverId: id, data: { cli_version: 'V1.7.1', server_version: 'V1.7.1' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getServiceStatus(id) { return { success: true, serverId: id, data: { status: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getRuntimeStatus(id) { return { success: true, serverId: id, data: { state: 'running', pid: 12 }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigTest(id) { return { success: true, serverId: id, data: { valid: true }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteList(id) {
+      return {
+        success: true,
+        serverId: id,
+        data: { sites: [{ name: 'web-a', server_name: 'a.example', listen: 443, enabled: true }, { name: 'web-b', server_name: 'b.example', listen: 80, enabled: true }] },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T09:00:00Z',
+      }
+    },
+    async getSiteShow(id, name) {
+      showCalls++
+      return {
+        success: true,
+        serverId: id,
+        data: {
+          name,
+          merged: false,
+          server: { listen: [443], server_name: 'a.example', tls: true, location: [{ url: '/api', type: 'proxy', proxy_pass: 'http://127.0.0.1:9000' }] },
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T09:00:00Z',
+      }
+    },
+    async getCertList(id) { return { success: true, serverId: id, data: { certificates: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigShow() { throw new Error('unused') },
+    async checkCert() { throw new Error('unused') },
+    async queryLogs() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'`)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+  await h.click(h.findButton('详情'))
+  await h.click(h.findButton('站点 (2)'))
+  assert.equal(showCalls, 0, 'site/show must NOT prefetch when listing sites')
+
+  await h.click(h.findAllButtons('查看详情')[0])
+  assert.equal(showCalls, 1)
+  assert.match(h.text(), /站点详情 · web-a/)
+  assert.match(h.text(), /反向代理/)
+  assert.match(h.text(), /http:\/\/127\.0\.0\.1:9000/)
+
+  await h.click(h.findByAria('关闭'))
+  await h.click(h.findAllButtons('查看详情')[0])
+  assert.equal(showCalls, 1, 'reopening cached site drawer must reuse snapshot')
+})
+
+test('CLIENT-16 cert list computes states, handles empty state, and runs user-initiated cert/check', async () => {
+  const servers = [{ id: 's-cert', label: 'Cert Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } }]
+  let checkCalls = 0
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: { pluginName: 'p', pluginVersion: '0.0.1', nodeVersion: 'v24', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 } } },
+    async probeServer(id) { return { success: true, serverId: id, data: { cli_version: 'V1.7.1' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getServiceStatus(id) { return { success: true, serverId: id, data: { status: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getRuntimeStatus(id) { return { success: true, serverId: id, data: { state: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigTest(id) { return { success: true, serverId: id, data: { valid: true }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteList(id) { return { success: true, serverId: id, data: { sites: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteShow() { throw new Error('unused') },
+    async getCertList(id) {
+      return {
+        success: true,
+        serverId: id,
+        data: {
+          renew_before_days: 30,
+          certificates: [
+            { domain: 'exp.example', issuer: 'CA1', days_left: -3 },
+            { domain: 'soon.example', issuer: 'CA2', days_left: 10 },
+            { domain: 'ok.example', issuer: 'CA3', days_left: 90 },
+            { domain: 'unk.example', issuer: 'CA4' },
+          ],
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T09:00:00Z',
+      }
+    },
+    async checkCert(id, domain) {
+      checkCalls++
+      return {
+        success: true,
+        serverId: id,
+        data: { domain, passed: true, status: 'valid', days_left: 90, checks: { parse: { checked: true, ok: true } } },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T09:00:00Z',
+      }
+    },
+    async getConfigShow() { throw new Error('unused') },
+    async queryLogs() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'`)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+  await h.click(h.findButton('详情'))
+  await h.click(h.findButton('证书 (4)'))
+  const t = h.text()
+  assert.match(t, /已过期/)
+  assert.match(t, /即将到期/)
+  assert.match(t, /有效/)
+  assert.match(t, /未知/)
+  assert.equal(checkCalls, 0)
+
+  const detailButtons = h.findAllButtons('详情')
+  assert.equal(detailButtons.length, 4)
+  await h.click(detailButtons[0])
+  assert.match(h.text(), /证书详情 · exp\.example/)
+  await h.click(h.findButton('检查此域名'))
+  assert.equal(checkCalls, 1)
+  assert.match(h.text(), /通过/)
+})
+
+test('CLIENT-17 config viewer supports tree collapse, search, sanitized JSON, and zero write actions', async () => {
+  const servers = [{ id: 's-cfg', label: 'Cfg Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } }]
+  let showCalls = 0
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: { pluginName: 'p', pluginVersion: '0.0.1', nodeVersion: 'v24', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 } } },
+    async probeServer(id) { return { success: true, serverId: id, data: { cli_version: 'V1.7.1' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getServiceStatus(id) { return { success: true, serverId: id, data: { status: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getRuntimeStatus(id) { return { success: true, serverId: id, data: { state: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigTest(id) { return { success: true, serverId: id, data: { valid: true, warnings: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteList(id) { return { success: true, serverId: id, data: { sites: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteShow() { throw new Error('unused') },
+    async getCertList(id) { return { success: true, serverId: id, data: { certificates: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigShow(id) {
+      showCalls++
+      return {
+        success: true,
+        serverId: id,
+        data: {
+          source: 'disk',
+          projection_mode: 'sanitized-structured',
+          redacted: true,
+          config: { log_root: '/var/log/fast-https', waf: { mode: 'monitor' } },
+          sites: [{ name: 'site-1' }],
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T09:00:00Z',
+      }
+    },
+    async checkCert() { throw new Error('unused') },
+    async queryLogs() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'`)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+  await h.click(h.findButton('配置'))
+  assert.equal(showCalls, 0, 'config/show only triggers on explicit load')
+
+  await h.click(h.findButton('加载配置'))
+  assert.equal(showCalls, 1)
+  assert.match(h.text(), /sanitized-structured/)
+  assert.match(h.text(), /log_root/)
+  assert.doesNotMatch(h.text(), /保存配置|应用配置|重新加载服务/)
+
+  await h.click(h.findButton('脱敏 JSON'))
+  assert.match(h.text(), /"mode": "monitor"/)
+  assert.equal(showCalls, 1)
+})
+
+test('CLIENT-18 logs charts support class filtering with zero extra RPC and guard <2 timestamp trends', async () => {
+  const mkData = (records, extra = {}) => ({
+    server: 's-log',
+    action: 'access',
+    records,
+    returned_count: records.length,
+    source_state: 'scanned',
+    range_complete: false,
+    scan_truncated: false,
+    output_truncated: false,
+    limit_truncated: false,
+    record_truncated: false,
+    context_truncated: false,
+    truncated: false,
+    warnings: [],
+    ...extra,
+  })
+  const h = await createInteractiveHarness(`export { LogsCharts } from './src/ui/components/LogsCharts.tsx'`)
+
+  let pickedStatus = ''
+  await h.mount(() =>
+    React.createElement(h.exports.LogsCharts, {
+      data: mkData([{ time: '2026-12-31T08:00:00Z', status: 200 }]),
+      timezone: 'cst',
+      localStatus: pickedStatus,
+      onSelectLocalStatus: (v) => { pickedStatus = v },
+      selectedErrorType: '',
+      onSelectErrorType: () => {},
+      selectedLevel: '',
+      onSelectLevel: () => {},
+      selectedBucket: null,
+      onSelectBucket: () => {},
+    }),
+  )
+  assert.match(h.text(), /有效时间戳样本不足/)
+
+  await h.mount(() =>
+    React.createElement(h.exports.LogsCharts, {
+      data: mkData([
+        { time: '2026-12-31T08:00:00Z', status: 200 },
+        { time: '2026-12-31T08:05:00Z', status: 404 },
+        { time: '2026-12-31T08:10:00Z', status: 502 },
+      ]),
+      timezone: 'cst',
+      localStatus: pickedStatus,
+      onSelectLocalStatus: (v) => { pickedStatus = v },
+      selectedErrorType: '',
+      onSelectErrorType: () => {},
+      selectedLevel: '',
+      onSelectLevel: () => {},
+      selectedBucket: null,
+      onSelectBucket: () => {},
+    }),
+  )
+  assert.match(h.text(), /仅覆盖当前返回样本/)
+  await h.click(h.findButton('5xx'))
+  assert.equal(pickedStatus, '5xx')
+})
+
+test('CLIENT-19 missing runtime metrics display 未获取 (never 0) and diagnosis persists across navigation', async () => {
+  const servers = [{ id: 's-m', label: 'Metric Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } }]
+  let diagCalls = 0
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: { pluginName: 'p', pluginVersion: '0.0.1', nodeVersion: 'v24', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 } } },
+    async probeServer(id) { return { success: true, serverId: id, data: { cli_version: 'V1.7.1' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getServiceStatus(id) { diagCalls++; return { success: true, serverId: id, data: { status: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getRuntimeStatus(id) { return { success: true, serverId: id, data: { state: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigTest(id) { return { success: true, serverId: id, data: { valid: true }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteList(id) { return { success: true, serverId: id, data: { sites: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getCertList(id) { return { success: true, serverId: id, data: { certificates: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async queryLogs(p) { return { success: true, serverId: p.server, data: { server: p.server, action: p.action, records: [], returned_count: 0, source_state: 'empty', range_complete: true, scan_truncated: false, output_truncated: false, limit_truncated: false, record_truncated: false, context_truncated: false, truncated: false, warnings: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteShow() { throw new Error('unused') },
+    async getConfigShow() { throw new Error('unused') },
+    async checkCert() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'`)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+  await h.click(h.findButton('详情'))
+  const detailText = h.text()
+  assert.match(detailText, /运行时长未获取/)
+  assert.match(detailText, /累计请求数未获取/)
+  assert.match(detailText, /当前连接数未获取/)
+
+  // Run diagnosis, leave page, return — bundle preserved with zero re-query.
+  await h.click(h.findButton('故障诊断'))
+  const before = diagCalls
+  await h.click(h.findButton('开始诊断'))
+  const afterRun = diagCalls
+  assert.ok(afterRun > before)
+  await h.click(h.findButton('服务器总览'))
+  await h.click(h.findButton('故障诊断'))
+  assert.equal(diagCalls, afterRun, 'returning to diagnosis must preserve saved bundle')
+  assert.match(h.text(), /已确认事实/)
 })

@@ -7,8 +7,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   isAbortError,
+  type AccessLogOutcome,
   type CertListData,
   type ConfigTestData,
+  type DiagnosisBundle,
+  type DiagnosisCheckKey as CheckKey,
+  type DiagnosisFactItem as FactItem,
+  type DiagnosisIssueItem as IssueItem,
+  type DiagnosisTimelineItem as TimelineItem,
+  type LogCoverageState,
   type LogKind,
   type LogQueryData,
   type LogRecord,
@@ -36,28 +43,13 @@ import {
   isPolicyOrPermissionError,
   parseTimestampMs,
 } from '../utils/format'
-import { Button, KeyValueList, SelectField } from '../components/Controls'
+import { Button, KeyValueList, SegmentedControl, SelectField } from '../components/Controls'
 import { Icon } from '../components/Icons'
 import { MetricStrip } from '../components/MetricCard'
 import { PageHeader } from '../components/PageHeader'
 import { EmptyState, InfoBanner, LoadingState } from '../components/StateFeedback'
 import { HttpStatusBadge, StatusDot, Tag } from '../components/StatusTag'
 import { STATUS_TONE_CLASS } from '../theme/tokens'
-
-type CheckKey = 'service' | 'runtime' | 'config' | 'accessLogs' | 'errorLogs' | 'sites' | 'certs'
-
-type AccessLogOutcome =
-  | 'unchecked'
-  | 'scanned'
-  | 'empty'
-  | 'missing'
-  | 'unknown'
-  | 'truncated_empty'
-  | 'anomalous_empty'
-  | 'denied'
-  | 'error'
-
-type LogCoverageState = 'unchecked' | 'complete' | 'incomplete' | 'unavailable'
 
 const NEAR_TIME_MS = 60_000
 
@@ -70,45 +62,6 @@ const CHECK_OPTIONS: readonly { key: CheckKey; label: string; defaultOn: boolean
   { key: 'sites', label: '站点列表', defaultOn: false },
   { key: 'certs', label: '证书列表', defaultOn: false },
 ]
-
-interface TimelineItem {
-  id: string
-  time: string
-  kind: LogKind
-  title: string
-  host: string
-  badge: string
-  tone: StatusTone
-  clueNote: string
-}
-
-interface FactItem {
-  label: string
-  value: string
-  tone: StatusTone
-}
-
-interface IssueItem {
-  dimension: string
-  code: string
-  message: string
-}
-
-interface DiagnosisBundle {
-  serverId: string
-  since: LogSince
-  completedAt: string
-  checkedKeys: CheckKey[]
-  facts: FactItem[]
-  denials: IssueItem[]
-  failures: IssueItem[]
-  gaps: string[]
-  timeline: TimelineItem[]
-  accessLogOutcome: AccessLogOutcome
-  error502Count: number | null
-  upstreamErrorCount: number | null
-  logCoverage: LogCoverageState
-}
 
 function labelForCheck(key: CheckKey): string {
   return CHECK_OPTIONS.find((c) => c.key === key)?.label ?? key
@@ -201,6 +154,8 @@ export function DiagnosisPage({
   serverId,
   onChangeServer,
   timezone,
+  savedBundle = null,
+  onSaveBundle,
   onOpenDetail,
   onOpenLogs,
   onRecordObservation,
@@ -210,18 +165,21 @@ export function DiagnosisPage({
   serverId: string
   onChangeServer: (serverId: string) => void
   timezone: WorkbenchTimezone
+  savedBundle?: DiagnosisBundle | null
+  onSaveBundle?: (bundle: DiagnosisBundle) => void
   onOpenDetail: (serverId: string) => void
   onOpenLogs: (serverId: string, kind: LogKind, since?: LogSince) => void
   onRecordObservation: (obs: ServerObservation) => void
 }) {
-  const [since, setSince] = useState<LogSince>('30m')
+  const [since, setSince] = useState<LogSince>(savedBundle?.since ?? '30m')
   const [selectedChecks, setSelectedChecks] = useState<ReadonlySet<CheckKey>>(
     () => new Set(CHECK_OPTIONS.filter((c) => c.defaultOn).map((c) => c.key)),
   )
   const [running, setRunning] = useState(false)
   const [cancelled, setCancelled] = useState(false)
-  const [bundle, setBundle] = useState<DiagnosisBundle | null>(null)
+  const [localBundle, setLocalBundle] = useState<DiagnosisBundle | null>(savedBundle)
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null)
+  const [timelineFilter, setTimelineFilter] = useState<'all' | 'access' | 'error'>('all')
 
   const abortRef = useRef<AbortController | null>(null)
   const seqRef = useRef(0)
@@ -671,8 +629,10 @@ export function DiagnosisPage({
       upstreamErrorCount: errorData ? errorRecords.length : null,
       logCoverage,
     }
-    setBundle(nextBundle)
+    setLocalBundle(nextBundle)
+    onSaveBundle?.(nextBundle)
     setSelectedEventId(timeline[0]?.id ?? null)
+    setTimelineFilter('all')
     setRunning(false)
 
     const issueTotal = denials.length + failures.length
@@ -718,10 +678,18 @@ export function DiagnosisPage({
     })
   }, [onRecordObservation, serverId])
 
-  const activeBundle = bundle && bundle.serverId === serverId ? bundle : null
+  const activeBundle =
+    localBundle && localBundle.serverId === serverId
+      ? localBundle
+      : savedBundle && savedBundle.serverId === serverId
+        ? savedBundle
+        : null
+  const visibleTimeline = activeBundle
+    ? activeBundle.timeline.filter((item) => timelineFilter === 'all' || item.kind === timelineFilter)
+    : []
   const selectedEvent =
-    activeBundle?.timeline.find((item) => item.id === selectedEventId) ??
-    activeBundle?.timeline[0] ??
+    visibleTimeline.find((item) => item.id === selectedEventId) ??
+    visibleTimeline[0] ??
     null
 
   const error502Metric = (() => {
@@ -931,7 +899,7 @@ export function DiagnosisPage({
 
             <div className="fh-wb-split">
               <div className="fh-wb-stack">
-                <section className="fh-wb-panel">
+                <section className="fh-wb-panel fh-wb-tier-facts">
                   <div className="fh-wb-bar">
                     <h2>已确认事实</h2>
                     <small>
@@ -956,15 +924,27 @@ export function DiagnosisPage({
                 <section className="fh-wb-panel">
                   <div className="fh-wb-bar">
                     <h2>事件时间线与相关性线索</h2>
-                    <small>{formatSinceLabel(activeBundle.since)}</small>
+                    <div className="fh-wb-right fh-wb-flex" style={{ gap: 8 }}>
+                      <SegmentedControl<'all' | 'access' | 'error'>
+                        ariaLabel="时间线类型筛选"
+                        value={timelineFilter}
+                        onChange={setTimelineFilter}
+                        options={[
+                          { value: 'all', label: `全部 ${activeBundle.timeline.length}` },
+                          { value: 'access', label: '访问 5xx' },
+                          { value: 'error', label: '错误日志' },
+                        ]}
+                      />
+                      <small>{formatSinceLabel(activeBundle.since)}</small>
+                    </div>
                   </div>
-                  {activeBundle.timeline.length === 0 ? (
+                  {visibleTimeline.length === 0 ? (
                     <div className="fh-wb-box">
-                      <p>本次返回的 5xx 访问日志与错误日志中无时间线事件。</p>
+                      <p>当前筛选下无时间线事件。</p>
                     </div>
                   ) : (
                     <div>
-                      {activeBundle.timeline.slice(0, 40).map((event) => {
+                      {visibleTimeline.slice(0, 40).map((event) => {
                         const active = selectedEvent?.id === event.id
                         return (
                           <button
@@ -1030,7 +1010,7 @@ export function DiagnosisPage({
                 ) : null}
 
                 {activeBundle.denials.length > 0 ? (
-                  <section className="fh-wb-panel">
+                  <section className="fh-wb-panel fh-wb-tier-denied">
                     <div className="fh-wb-bar">
                       <h2>权限或执行策略拒绝</h2>
                     </div>
@@ -1050,7 +1030,7 @@ export function DiagnosisPage({
                 ) : null}
 
                 {activeBundle.failures.length > 0 ? (
-                  <section className="fh-wb-panel">
+                  <section className="fh-wb-panel fh-wb-tier-failed">
                     <div className="fh-wb-bar">
                       <h2>查询失败（通信 / 执行异常）</h2>
                     </div>
