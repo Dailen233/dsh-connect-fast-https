@@ -764,7 +764,7 @@ test('CLIENT-08 unknown + 0 records never renders as empty and counts as restric
   const patrolText = h.text()
   assert.doesNotMatch(patrolText, /正常 \/ 无匹配/)
   assert.match(patrolText, /查询成功（含无匹配） 0/)
-  assert.match(patrolText, /异常 \/ 缺失 \/ 未知 1/)
+  assert.match(patrolText, /异常 \/ 缺失 \/ 受限 \/ 未知 1/)
   assert.match(patrolText, /状态未知/)
 
   // Overview counts unknown as issue/restricted (not ok)
@@ -1142,5 +1142,206 @@ test('CLIENT-13 createDshLiveDataPort rejects missing/mismatched server_id, data
     assert.equal(res.success, false, `${tc.name} must fail`)
     assert.equal(res.data, null, `${tc.name} must clear data`)
     assert.equal(res.error?.code, 'INVALID_ARGUMENT', `${tc.name} must report INVALID_ARGUMENT`)
+  }
+})
+
+test('CLIENT-14 distinguishes scanned+0 truncated/anomalous from empty, unknown, and scanned non-empty truncated', async () => {
+  const hostInfo = { pluginName: 'dsh-connect-fast-https', pluginVersion: '0.0.1', nodeVersion: 'v24.22.3', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 }
+  const makeServer = (id, label) => ({
+    id,
+    label,
+    mode: 'ssh',
+    operations: 'read-only',
+    permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false },
+  })
+  const servers = [
+    makeServer('s-trunc-0', 'Scanned 0 Truncated'),
+    makeServer('s-anom-0', 'Scanned 0 NoTrunc'),
+    makeServer('s-empty-0', 'Empty 0'),
+    makeServer('s-unk-0', 'Unknown 0'),
+    makeServer('s-trunc-n', 'Scanned NonEmpty Truncated'),
+  ]
+
+  function makeLogResponse(params, overrides) {
+    return {
+      success: true,
+      serverId: params.server,
+      data: {
+        server: params.server,
+        action: params.action,
+        records: [],
+        returned_count: 0,
+        source_state: 'scanned',
+        range_complete: true,
+        scan_truncated: false,
+        output_truncated: false,
+        limit_truncated: false,
+        record_truncated: false,
+        context_truncated: false,
+        truncated: false,
+        warnings: [],
+        ...overrides,
+      },
+      error: null,
+      untrusted: true,
+      observedAt: '2026-12-31T09:00:00Z',
+    }
+  }
+
+  let logCalls = 0
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: hostInfo } },
+    async getServiceStatus(id) { return { success: true, serverId: id, data: { status: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getRuntimeStatus(id) { return { success: true, serverId: id, data: { state: 'running', pid: 42 }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigTest(id) { return { success: true, serverId: id, data: { valid: true }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async queryLogs(params) {
+      logCalls++
+      if (params.server === 's-trunc-0') {
+        return makeLogResponse(params, {
+          source_state: 'scanned',
+          records: [],
+          returned_count: 0,
+          context_truncated: true,
+          truncated: true,
+        })
+      }
+      if (params.server === 's-anom-0') {
+        return makeLogResponse(params, {
+          source_state: 'scanned',
+          records: [],
+          returned_count: 0,
+          context_truncated: false,
+          truncated: false,
+        })
+      }
+      if (params.server === 's-empty-0') {
+        return makeLogResponse(params, {
+          source_state: 'empty',
+          records: [],
+          returned_count: 0,
+        })
+      }
+      if (params.server === 's-unk-0') {
+        return makeLogResponse(params, {
+          source_state: 'unknown',
+          records: [],
+          returned_count: 0,
+          range_complete: false,
+        })
+      }
+      return makeLogResponse(params, {
+        source_state: 'scanned',
+        records: [{ time: '2026-12-31T08:50:00Z', status: 502, method: 'GET', path: '/kept', host: 'app.example' }],
+        returned_count: 1,
+        context_truncated: true,
+        truncated: true,
+      })
+    },
+    async probeServer() { throw new Error('unused') },
+    async getConfigShow() { throw new Error('unused') },
+    async getSiteList() { throw new Error('unused') },
+    async getCertList() { throw new Error('unused') },
+    async checkCert() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`
+    export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'
+    export { DiagnosisPage } from './src/ui/pages/DiagnosisPage.tsx'
+  `)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+
+  // 1. Patrol all 5 targets together.
+  await h.click(h.findButton('多机巡检'))
+  for (const s of servers) {
+    await h.setChecked(h.findByAria(s.id), true)
+  }
+  await h.click(h.findButton('开始巡检'))
+  assert.equal(logCalls, 5)
+  const patrolText = h.text()
+  // Only s-empty-0 (empty) + s-trunc-n (non-empty scanned) belong in queryOk (2).
+  // s-trunc-0 (restricted/truncated), s-anom-0 (restricted/anomalous), s-unk-0 (unknown) belong in issue (3).
+  assert.match(patrolText, /查询成功（含无匹配） 2/)
+  assert.match(patrolText, /异常 \/ 缺失 \/ 受限 \/ 未知 3/)
+  assert.match(patrolText, /结果已截断/)
+  assert.match(patrolText, /结果异常 \/ 证据不足/)
+  assert.match(patrolText, /已扫描无匹配/)
+  assert.match(patrolText, /状态未知/)
+  assert.match(patrolText, /已取得日志/)
+
+  // 2. Overview counts reflect restricted items under 异常 / 受限 (not 查询成功).
+  await h.click(h.findButton('服务器总览'))
+  const ovText = h.text()
+  assert.match(ovText, /查询成功 2/)
+  assert.match(ovText, /异常 \/ 受限 3/)
+  assert.match(ovText, /结果受限/)
+
+  // 3. Reusing each patrol snapshot in LogsPage yields exact semantics with 0 extra RPC.
+  await h.click(h.findButton('多机巡检'))
+  await h.click(h.findAllButtons('查看结果')[0]) // s-trunc-0
+  let logsText = h.text()
+  assert.match(logsText, /结果已截断，当前没有可展示的记录/)
+  assert.match(logsText, /不能据此判断原始匹配数量为零/)
+  assert.doesNotMatch(logsText, /已扫描无匹配|扫描范围内无匹配记录|当前条件无匹配/)
+  assert.equal(logCalls, 5)
+
+  await h.click(h.findButton('返回多机巡检'))
+  await h.click(h.findAllButtons('查看结果')[1]) // s-anom-0
+  logsText = h.text()
+  assert.match(logsText, /日志结果状态异常或证据不足（scanned · 0 条）/)
+  assert.doesNotMatch(logsText, /扫描范围内无匹配记录（empty）/)
+  assert.equal(logCalls, 5)
+
+  await h.click(h.findButton('返回多机巡检'))
+  await h.click(h.findAllButtons('查看结果')[2]) // s-empty-0
+  logsText = h.text()
+  assert.match(logsText, /扫描范围内无匹配记录（empty）/)
+  assert.equal(logCalls, 5)
+
+  await h.click(h.findButton('返回多机巡检'))
+  await h.click(h.findAllButtons('查看结果')[3]) // s-unk-0
+  logsText = h.text()
+  assert.match(logsText, /日志源状态未知（unknown）/)
+  assert.doesNotMatch(logsText, /扫描范围内无匹配记录（empty）/)
+  assert.equal(logCalls, 5)
+
+  await h.click(h.findButton('返回多机巡检'))
+  await h.click(h.findAllButtons('查看结果')[4]) // s-trunc-n
+  logsText = h.text()
+  assert.match(logsText, /\/kept/)
+  assert.match(logsText, /当前返回样本已被截断/)
+  assert.equal(logCalls, 5)
+
+  // 4. DiagnosisPage 502 & coverage semantics for all 5 cases.
+  const diagCases = [
+    { id: 's-trunc-0', expect502: /502 请求 \(样本\)结果已截断/, forbid502Zero: true, expectCov: /日志时间覆盖不完整/ },
+    { id: 's-anom-0', expect502: /502 请求 \(样本\)样本不足/, forbid502Zero: true, expectCov: /日志时间覆盖不完整/ },
+    { id: 's-empty-0', expect502: /502 请求 \(样本\)0条/, forbid502Zero: false, expectCov: /日志时间覆盖完整/ },
+    { id: 's-unk-0', expect502: /502 请求 \(样本\)状态未知/, forbid502Zero: true, expectCov: /日志时间覆盖不完整/ },
+    { id: 's-trunc-n', expect502: /502 请求 \(样本\)1条/, forbid502Zero: true, expectCov: /日志时间覆盖不完整/ },
+  ]
+  for (const tc of diagCases) {
+    const d = await createInteractiveHarness(`
+      export { DiagnosisPage } from './src/ui/pages/DiagnosisPage.tsx'
+    `)
+    await d.mount(() =>
+      React.createElement(d.exports.DiagnosisPage, {
+        port,
+        servers,
+        serverId: tc.id,
+        onChangeServer() {},
+        timezone: 'cst',
+        onOpenDetail() {},
+        onOpenLogs() {},
+        onRecordObservation() {},
+      }),
+    )
+    await d.click(d.findButton('开始诊断'))
+    const dt = d.text()
+    assert.match(dt, tc.expect502, `${tc.id} 502 metric mismatch`)
+    if (tc.forbid502Zero) {
+      assert.doesNotMatch(dt, /502 请求 \(样本\)0条/, `${tc.id} must not display deterministic 0 条`)
+    }
+    assert.match(dt, tc.expectCov, `${tc.id} coverage mismatch`)
   }
 })

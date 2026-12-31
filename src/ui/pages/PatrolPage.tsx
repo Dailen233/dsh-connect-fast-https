@@ -19,14 +19,18 @@ import {
   type WorkbenchDataPort,
   type WorkbenchTimezone,
 } from '../../contracts/workbench'
-import { describeError, formatSinceLabel, formatTimestamp } from '../utils/format'
+import { describeError, formatSinceLabel, formatTimestamp, hasAnyLogTruncation } from '../utils/format'
 import { Button, SegmentedControl, SelectField } from '../components/Controls'
 import { Icon } from '../components/Icons'
 import { PageHeader } from '../components/PageHeader'
 import { EmptyState, InfoBanner } from '../components/StateFeedback'
 import { StatusDot, Tag } from '../components/StatusTag'
 
-function phaseBadge(phase: PatrolItemPhase, errorCode?: string): { label: string; tone: StatusTone } {
+function phaseBadge(
+  phase: PatrolItemPhase,
+  errorCode?: string,
+  truncated?: boolean,
+): { label: string; tone: StatusTone } {
   switch (phase) {
     case 'queued':
       return { label: '待执行', tone: 'dim' }
@@ -40,6 +44,10 @@ function phaseBadge(phase: PatrolItemPhase, errorCode?: string): { label: string
       return { label: '日志源缺失', tone: 'amber' }
     case 'unknown':
       return { label: '状态未知', tone: 'amber' }
+    case 'restricted':
+      return truncated
+        ? { label: '结果已截断', tone: 'amber' }
+        : { label: '结果异常 / 证据不足', tone: 'amber' }
     case 'cancelled':
       return { label: '已取消', tone: 'dim' }
     case 'error':
@@ -237,18 +245,14 @@ export function PatrolPage({
             observedAt: res.observedAt,
             logKind: kind,
           })
-        } else if (data.source_state === 'empty' || data.records.length === 0) {
-          const summary =
-            data.source_state === 'empty'
-              ? 'empty · 扫描范围内无匹配'
-              : 'scanned · 当前条件无匹配'
+        } else if (data.source_state === 'empty') {
           updateItem(myRunId, targetId, {
             phase: 'empty',
             params,
             result: res,
             returnedCount: 0,
             truncated: data.truncated,
-            summary,
+            summary: 'empty · 扫描范围内无匹配',
             updatedAt: res.observedAt,
           })
           onRecordObservation({
@@ -257,7 +261,30 @@ export function PatrolPage({
             label: kind === 'error' ? '巡检·错误日志' : '巡检·访问日志',
             status: 'empty',
             tone: 'dim',
-            summary: `${data.source_state} · 0 条匹配`,
+            summary: 'empty · 0 条匹配',
+            observedAt: res.observedAt,
+            logKind: kind,
+          })
+        } else if (data.source_state === 'scanned' && data.records.length === 0) {
+          const isTruncated = hasAnyLogTruncation(data)
+          updateItem(myRunId, targetId, {
+            phase: 'restricted',
+            params,
+            result: res,
+            returnedCount: 0,
+            truncated: isTruncated,
+            summary: isTruncated
+              ? '结果已截断，当前没有可展示的记录（不能判断原始匹配数为 0）'
+              : 'scanned · 0 条且无截断证据（结果状态异常 / 证据不足）',
+            updatedAt: res.observedAt,
+          })
+          onRecordObservation({
+            serverId: targetId,
+            source: 'patrol',
+            label: kind === 'error' ? '巡检·错误日志' : '巡检·访问日志',
+            status: 'restricted',
+            tone: 'amber',
+            summary: isTruncated ? '结果已截断 · 无可展示记录' : '结果状态异常 / 证据不足',
             observedAt: res.observedAt,
             logKind: kind,
           })
@@ -385,7 +412,11 @@ export function PatrolPage({
     const settled = run.items.filter((i) => i.phase !== 'queued' && i.phase !== 'running').length
     const queryOkCount = run.items.filter((i) => i.phase === 'success' || i.phase === 'empty').length
     const issueCount = run.items.filter(
-      (i) => i.phase === 'error' || i.phase === 'missing' || i.phase === 'unknown',
+      (i) =>
+        i.phase === 'error' ||
+        i.phase === 'missing' ||
+        i.phase === 'unknown' ||
+        i.phase === 'restricted',
     ).length
     const cancelCount = run.items.filter((i) => i.phase === 'cancelled').length
     const statusTitle = run.running ? '巡检中' : run.cancelled ? '已取消' : '巡检完成'
@@ -394,7 +425,8 @@ export function PatrolPage({
         resultFilter === 'all' ||
         item.phase === 'error' ||
         item.phase === 'missing' ||
-        item.phase === 'unknown',
+        item.phase === 'unknown' ||
+        item.phase === 'restricted',
     )
 
     return (
@@ -440,7 +472,7 @@ export function PatrolPage({
             </div>
             <div className="fh-wb-row fh-wb-small" style={{ gap: 20 }}>
               <StatusDot label={`查询成功（含无匹配） ${queryOkCount}`} tone="green" />
-              <StatusDot label={`异常 / 缺失 / 未知 ${issueCount}`} tone="amber" />
+              <StatusDot label={`异常 / 缺失 / 受限 / 未知 ${issueCount}`} tone="amber" />
               <StatusDot label={`已取消 ${cancelCount}`} tone="dim" />
             </div>
           </section>
@@ -454,7 +486,7 @@ export function PatrolPage({
                   onChange={setResultFilter}
                   options={[
                     { value: 'all', label: `全部 ${run.items.length}` },
-                    { value: 'issue', label: `异常 / 缺失 / 未知 ${issueCount}` },
+                    { value: 'issue', label: `异常 / 缺失 / 受限 / 未知 ${issueCount}` },
                   ]}
                 />
               </div>
@@ -480,7 +512,7 @@ export function PatrolPage({
                   ) : (
                     visibleItems.map((item) => {
                       const server = servers.find((s) => s.id === item.serverId)
-                      const badge = phaseBadge(item.phase, item.errorCode)
+                      const badge = phaseBadge(item.phase, item.errorCode, item.truncated)
                       const canOpen = item.phase !== 'queued' && item.phase !== 'running'
                       return (
                         <tr key={item.serverId}>

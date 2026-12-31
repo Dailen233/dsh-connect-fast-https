@@ -34,6 +34,7 @@ import {
   getRecordHost,
   getRecordText,
   getRecordTime,
+  hasAnyLogTruncation,
   isHostRedacted,
 } from '../utils/format'
 import { Button, DetailList, SearchInput, SelectField } from '../components/Controls'
@@ -204,7 +205,7 @@ export function LogsPage({
             observedAt: result.observedAt,
             logKind: params.action,
           })
-        } else if (data.source_state === 'empty' || data.records.length === 0) {
+        } else if (data.source_state === 'empty') {
           setPhase('empty')
           onRecordObservation({
             serverId: params.server,
@@ -212,7 +213,20 @@ export function LogsPage({
             label: params.action === 'error' ? '错误日志' : '访问日志',
             status: 'empty',
             tone: 'dim',
-            summary: `${data.source_state} · 0 条匹配`,
+            summary: 'empty · 0 条匹配',
+            observedAt: result.observedAt,
+            logKind: params.action,
+          })
+        } else if (data.source_state === 'scanned' && data.records.length === 0) {
+          const isTruncated = hasAnyLogTruncation(data)
+          setPhase('empty')
+          onRecordObservation({
+            serverId: params.server,
+            source: 'logs',
+            label: params.action === 'error' ? '错误日志' : '访问日志',
+            status: 'restricted',
+            tone: 'amber',
+            summary: isTruncated ? '结果已截断 · 无可展示记录' : '结果状态异常 / 证据不足',
             observedAt: result.observedAt,
             logKind: params.action,
           })
@@ -617,14 +631,10 @@ export function LogsPage({
                 </Button>
               </div>
             </>
-          ) : activeData && (activeData.source_state === 'empty' || records.length === 0) ? (
+          ) : activeData && activeData.source_state === 'empty' ? (
             <EmptyState
               icon="search"
-              title={
-                activeData.source_state === 'empty'
-                  ? '扫描范围内无匹配记录（empty）'
-                  : '已扫描活动日志，当前条件无匹配（scanned）'
-              }
+              title="扫描范围内无匹配记录（empty）"
               description={`已扫描活动日志文件${activeData.scanned_bytes !== undefined ? `（${formatBytes(activeData.scanned_bytes)}）` : ''}，但未命中当前筛选条件。零匹配仅代表当前扫描范围，不能证明没有发生过故障。`}
               action={
                 <div className="fh-wb-row">
@@ -641,6 +651,84 @@ export function LogsPage({
                 </div>
               }
             />
+          ) : activeData &&
+            activeData.source_state === 'scanned' &&
+            records.length === 0 &&
+            hasAnyLogTruncation(activeData) ? (
+            <>
+              <EmptyState
+                icon="warn"
+                tone="amber"
+                title="结果已截断，当前没有可展示的记录"
+                description="已完成活动日志扫描并命中记录，但受输出预算或截断限制，当前没有可展示的记录。不能据此判断原始匹配数量为零；请缩小时间范围或补充域名/状态码过滤后重试。"
+                action={
+                  <div className="fh-wb-row">
+                    <Button onClick={onOpenScopeDrawer}>查询范围</Button>
+                    <Button onClick={() => onOpenDetail(serverId)}>查看服务器</Button>
+                    <Button onClick={() => triggerQuery()}>重新查询</Button>
+                  </div>
+                }
+              />
+              <div className="fh-wb-boundary-row">
+                <Tag>source_state: scanned</Tag>
+                <Tag>{`range_complete: ${String(activeData.range_complete)}`}</Tag>
+                <Tag icon={activeData.limit_truncated ? 'warn' : undefined}>
+                  {`limit_truncated: ${String(activeData.limit_truncated)}`}
+                </Tag>
+                <Tag icon={activeData.context_truncated ? 'warn' : undefined}>
+                  {`context_truncated: ${String(activeData.context_truncated)}`}
+                </Tag>
+                {activeData.output_truncated ? (
+                  <Tag icon="warn">output_truncated: true</Tag>
+                ) : null}
+                {activeData.scan_truncated ? (
+                  <Tag icon="warn">scan_truncated: true</Tag>
+                ) : null}
+                {activeData.record_truncated ? (
+                  <Tag icon="warn">record_truncated: true</Tag>
+                ) : null}
+                <Button
+                  variant="link"
+                  mini
+                  icon="info"
+                  className={`fh-wb-right ${STATUS_TONE_CLASS.amber}`}
+                  onClick={onOpenScopeDrawer}
+                >
+                  查询范围
+                </Button>
+              </div>
+            </>
+          ) : activeData && activeData.source_state === 'scanned' && records.length === 0 ? (
+            <>
+              <EmptyState
+                icon="warn"
+                tone="amber"
+                title="日志结果状态异常或证据不足（scanned · 0 条）"
+                description="响应标记 source_state = scanned 但未返回任何记录且缺少截断证据。不允许自动降级为 empty 或据此推断无故障，请核对查询范围或目标服务响应。"
+                action={
+                  <div className="fh-wb-row">
+                    <Button onClick={onOpenScopeDrawer}>查询范围</Button>
+                    <Button onClick={() => onOpenDetail(serverId)}>查看服务器</Button>
+                    <Button onClick={() => triggerQuery()}>重新查询</Button>
+                  </div>
+                }
+              />
+              <div className="fh-wb-boundary-row">
+                <Tag icon="warn">source_state: scanned</Tag>
+                <Tag>{`range_complete: ${String(activeData.range_complete)}`}</Tag>
+                <Tag>{`limit_truncated: ${String(activeData.limit_truncated)}`}</Tag>
+                <Tag>{`context_truncated: ${String(activeData.context_truncated)}`}</Tag>
+                <Button
+                  variant="link"
+                  mini
+                  icon="info"
+                  className={`fh-wb-right ${STATUS_TONE_CLASS.amber}`}
+                  onClick={onOpenScopeDrawer}
+                >
+                  查询范围
+                </Button>
+              </div>
+            </>
           ) : activeData ? (
             <>
               {activeData.source_state === 'unknown' ? (

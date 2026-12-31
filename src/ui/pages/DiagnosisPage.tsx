@@ -52,6 +52,8 @@ type AccessLogOutcome =
   | 'empty'
   | 'missing'
   | 'unknown'
+  | 'truncated_empty'
+  | 'anomalous_empty'
   | 'denied'
   | 'error'
 
@@ -268,6 +270,7 @@ export function DiagnosisPage({
     let serviceRunning: string | null = null
     let runtimeRunning = false
     let hasUnknownLogSource = false
+    let hasRestrictedLogSource = false
 
     const recordIssue = (dimension: string, code: string, message: string) => {
       if (isPolicyOrPermissionError(code)) {
@@ -468,18 +471,36 @@ export function DiagnosisPage({
             return
           }
           accessData = res.data
-          accessOutcome = res.data.source_state
-          if (res.data.source_state === 'unknown') hasUnknownLogSource = true
-          facts.push({
-            label: '访问日志 (5xx)',
-            value: `${res.data.records.length} 条 · source_state=${res.data.source_state}`,
-            tone:
-              res.data.source_state === 'missing' || res.data.source_state === 'unknown'
-                ? 'amber'
-                : res.data.records.length > 0
+          if (res.data.source_state === 'scanned' && res.data.records.length === 0) {
+            const isTruncated = hasAnyLogTruncation(res.data)
+            hasRestrictedLogSource = true
+            accessOutcome = isTruncated ? 'truncated_empty' : 'anomalous_empty'
+            facts.push({
+              label: '访问日志 (5xx)',
+              value: isTruncated
+                ? '结果已截断，当前没有可展示的记录 (source_state=scanned)'
+                : '结果状态异常 / 证据不足 (source_state=scanned, 0 条)',
+              tone: 'amber',
+            })
+            addGap(
+              isTruncated
+                ? '访问日志 (5xx) 已扫描命中但全部记录被截断裁剪，不能据此判断原始 502/5xx 数量为零。'
+                : '访问日志 (5xx) 返回 source_state=scanned 且 0 条记录但无截断证据，不得降级为 empty 或判定 502 数为零。',
+            )
+          } else {
+            accessOutcome = res.data.source_state
+            if (res.data.source_state === 'unknown') hasUnknownLogSource = true
+            facts.push({
+              label: '访问日志 (5xx)',
+              value: `${res.data.records.length} 条 · source_state=${res.data.source_state}`,
+              tone:
+                res.data.source_state === 'missing' || res.data.source_state === 'unknown'
                   ? 'amber'
-                  : 'dim',
-          })
+                  : res.data.records.length > 0
+                    ? 'amber'
+                    : 'dim',
+            })
+          }
           collectLogWarnings('访问日志', res.data, res.warning, addGap)
         }),
       )
@@ -505,17 +526,34 @@ export function DiagnosisPage({
             return
           }
           errorData = res.data
-          if (res.data.source_state === 'unknown') hasUnknownLogSource = true
-          facts.push({
-            label: '错误日志',
-            value: `${res.data.records.length} 条 · source_state=${res.data.source_state}`,
-            tone:
-              res.data.source_state === 'missing' || res.data.source_state === 'unknown'
-                ? 'amber'
-                : res.data.records.length > 0
+          if (res.data.source_state === 'scanned' && res.data.records.length === 0) {
+            const isTruncated = hasAnyLogTruncation(res.data)
+            hasRestrictedLogSource = true
+            facts.push({
+              label: '错误日志',
+              value: isTruncated
+                ? '结果已截断，当前没有可展示的记录 (source_state=scanned)'
+                : '结果状态异常 / 证据不足 (source_state=scanned, 0 条)',
+              tone: 'amber',
+            })
+            addGap(
+              isTruncated
+                ? '错误日志已扫描命中但全部记录被截断裁剪，不能据此确认无上游错误。'
+                : '错误日志返回 source_state=scanned 且 0 条记录但无截断证据，不得降级为 empty 或确认无上游错误。',
+            )
+          } else {
+            if (res.data.source_state === 'unknown') hasUnknownLogSource = true
+            facts.push({
+              label: '错误日志',
+              value: `${res.data.records.length} 条 · source_state=${res.data.source_state}`,
+              tone:
+                res.data.source_state === 'missing' || res.data.source_state === 'unknown'
                   ? 'amber'
-                  : 'dim',
-          })
+                  : res.data.records.length > 0
+                    ? 'amber'
+                    : 'dim',
+            })
+          }
           collectLogWarnings('错误日志', res.data, res.warning, addGap)
         }),
       )
@@ -562,6 +600,7 @@ export function DiagnosisPage({
         okDims.every(
           (d) =>
             (d.source_state === 'scanned' || d.source_state === 'empty') &&
+            !(d.source_state === 'scanned' && d.records.length === 0) &&
             d.range_complete === true &&
             !hasAnyLogTruncation(d),
         )
@@ -641,7 +680,7 @@ export function DiagnosisPage({
     const obsStatus: ServerObservation['status'] =
       facts.length === 0 && issueTotal > 0
         ? 'error'
-        : issueTotal > 0 || hasUnknownLogSource
+        : issueTotal > 0 || hasUnknownLogSource || hasRestrictedLogSource
           ? 'partial'
           : 'ok'
     const obsTone: StatusTone =
@@ -698,6 +737,10 @@ export function DiagnosisPage({
         return { value: '日志缺失', unit: undefined, tone: 'amber' as StatusTone }
       case 'unknown':
         return { value: '状态未知', unit: undefined, tone: 'amber' as StatusTone }
+      case 'truncated_empty':
+        return { value: '结果已截断', unit: undefined, tone: 'amber' as StatusTone }
+      case 'anomalous_empty':
+        return { value: '样本不足', unit: undefined, tone: 'amber' as StatusTone }
       case 'scanned':
       case 'empty': {
         const count = activeBundle.error502Count ?? 0

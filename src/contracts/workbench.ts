@@ -94,7 +94,7 @@ export interface ServerObservation {
   serverId: string
   source: 'logs' | 'patrol' | 'probe' | 'detail' | 'diagnosis'
   label: string
-  status: 'ok' | 'empty' | 'missing' | 'unknown' | 'partial' | 'cancelled' | 'error'
+  status: 'ok' | 'empty' | 'missing' | 'unknown' | 'restricted' | 'partial' | 'cancelled' | 'error'
   tone: StatusTone
   summary: string
   errorCode?: string
@@ -279,6 +279,7 @@ export type PatrolItemPhase =
   | 'empty'
   | 'missing'
   | 'unknown'
+  | 'restricted'
   | 'error'
   | 'cancelled'
 
