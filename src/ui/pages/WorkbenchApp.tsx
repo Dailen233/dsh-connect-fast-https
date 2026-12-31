@@ -11,7 +11,7 @@ import type {
   WorkbenchThemePreference,
   WorkbenchTimezone,
 } from '../../contracts/workbench'
-import { formatSinceLabel } from '../utils/format'
+import { formatBytes, formatSinceLabel } from '../utils/format'
 import { DetailList, SelectField } from '../components/Controls'
 import { DetailDrawer } from '../components/DetailDrawer'
 import { WorkbenchNav } from '../components/WorkbenchNav'
@@ -70,8 +70,22 @@ export function WorkbenchApp({
               port={port}
               servers={state.servers}
               timezone={state.prefs.timezone}
+              selection={state.patrolSelection}
+              onSelectionChange={state.setPatrolSelection}
+              kind={state.patrolKind}
+              onKindChange={state.setPatrolKind}
+              since={state.patrolSince}
+              onSinceChange={state.setPatrolSince}
+              limit={state.patrolLimit}
+              onLimitChange={state.setPatrolLimit}
+              concurrency={state.patrolConcurrency}
+              onConcurrencyChange={state.setPatrolConcurrency}
+              run={state.patrolRun}
+              onRunChange={state.setPatrolRun}
+              abortRef={state.patrolAbortRef}
+              runIdRef={state.patrolRunIdRef}
               onRecordObservation={state.recordObservation}
-              onOpenLogs={(id, kind, since) => state.openLogs(id, kind, 'patrol', since)}
+              onOpenPatrolResult={state.openPatrolResult}
             />
           ) : state.page === 'logs' ? (
             <LogsPage
@@ -80,6 +94,8 @@ export function WorkbenchApp({
               serverId={state.serverId}
               onChangeServer={state.setServerId}
               logsIntent={state.logsIntent}
+              onConsumeLogsIntent={state.consumeLogsIntent}
+              activeLogSnapshot={state.activeLogSnapshot}
               timezone={state.prefs.timezone}
               previousPage={state.previousPage}
               onBack={() => state.navigate(state.previousPage ?? 'overview')}
@@ -144,6 +160,9 @@ export function WorkbenchApp({
                   { label: '条数上限', value: String(logSnap.params.limit) },
                   { label: '已返回', value: `${logSnapData.records.length} 条` },
                   { label: 'source_state', value: logSnapData.source_state },
+                  ...(logSnapData.scanned_bytes !== undefined
+                    ? [{ label: 'scanned_bytes', value: formatBytes(logSnapData.scanned_bytes) }]
+                    : []),
                   { label: 'range_complete', value: String(logSnapData.range_complete) },
                   { label: 'limit_truncated', value: String(logSnapData.limit_truncated) },
                   { label: 'output_truncated', value: String(logSnapData.output_truncated) },
@@ -164,6 +183,22 @@ export function WorkbenchApp({
               ) : (
                 <p>仅活动日志文件参与扫描，轮转日志未纳入；统计与图表均仅基于当前返回记录。</p>
               )}
+            </>
+          ) : logSnap && !logSnap.result.success ? (
+            <>
+              <h2>{logSnap.params.server}</h2>
+              <DetailList
+                items={[
+                  { label: '日志类型', value: logSnap.params.action === 'error' ? '错误日志' : '访问日志' },
+                  { label: '请求窗口', value: formatSinceLabel(logSnap.params.since) },
+                  { label: '条数上限', value: String(logSnap.params.limit) },
+                  { label: '执行结果', value: '查询失败 / 被拒绝' },
+                  { label: '错误码', value: logSnap.result.error?.code ?? 'ERROR' },
+                ]}
+              />
+              <hr />
+              <h3>错误说明</h3>
+              <p>{logSnap.result.error?.message || '本次只读查询未成功返回数据；打开本抽屉不会自动重试。'}</p>
             </>
           ) : (
             <p>当前尚未取得日志查询快照，打开本抽屉不会发起额外请求。</p>

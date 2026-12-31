@@ -53,6 +53,80 @@ function emptyDetailStates(serverId: string): DetailStates {
   }
 }
 
+const DETAIL_KEYS = ['probe', 'service', 'runtime', 'configTest', 'sites', 'certs'] as const
+type DetailDimensionKey = (typeof DETAIL_KEYS)[number]
+
+function summarizeDetailObservation(
+  targetId: string,
+  detailStates: DetailStates,
+  observedAt: string,
+): ServerObservation {
+  let okCount = 0
+  let errCount = 0
+  let cancelCount = 0
+  let firstErrorCode: string | undefined
+  for (const key of DETAIL_KEYS) {
+    const st = detailStates[key]
+    if (st.phase === 'success') okCount++
+    else if (st.phase === 'error') {
+      errCount++
+      if (!firstErrorCode && st.error?.code) firstErrorCode = st.error.code
+    } else if (st.phase === 'cancelled') {
+      cancelCount++
+    }
+  }
+
+  if (okCount === DETAIL_KEYS.length) {
+    return {
+      serverId: targetId,
+      source: 'detail',
+      label: '服务器详情',
+      status: 'ok',
+      tone: 'green',
+      summary: `六维查询全部完成（${okCount}/6）`,
+      observedAt,
+    }
+  }
+  if (okCount === 0 && errCount > 0) {
+    return {
+      serverId: targetId,
+      source: 'detail',
+      label: '服务器详情',
+      status: 'error',
+      tone: 'red',
+      summary: `六维查询全部失败（0/6，失败 ${errCount}${cancelCount > 0 ? ` / 取消 ${cancelCount}` : ''}）`,
+      errorCode: firstErrorCode,
+      observedAt,
+    }
+  }
+  if (okCount === 0 && errCount === 0 && cancelCount > 0) {
+    return {
+      serverId: targetId,
+      source: 'detail',
+      label: '服务器详情',
+      status: 'cancelled',
+      tone: 'dim',
+      summary: `六维刷新已取消（取消 ${cancelCount}/6）`,
+      observedAt,
+    }
+  }
+  const parts = [`成功 ${okCount}`]
+  if (errCount > 0) parts.push(`失败 ${errCount}`)
+  if (cancelCount > 0) parts.push(`取消 ${cancelCount}`)
+  const pending = DETAIL_KEYS.length - okCount - errCount - cancelCount
+  if (pending > 0) parts.push(`未完成 ${pending}`)
+  return {
+    serverId: targetId,
+    source: 'detail',
+    label: '服务器详情',
+    status: 'partial',
+    tone: 'amber',
+    summary: `部分完成（${parts.join(' / ')}）`,
+    errorCode: firstErrorCode,
+    observedAt,
+  }
+}
+
 export function ServerDetailPage({
   port,
   servers,
@@ -81,60 +155,81 @@ export function ServerDetailPage({
 
   const abortRef = useRef<AbortController | null>(null)
   const seqRef = useRef(0)
+  const statesRef = useRef<DetailStates>(emptyDetailStates(serverId))
+
+  const commitDimension = useCallback(
+    (
+      targetId: string,
+      key: DetailDimensionKey,
+      nextState: AsyncState<OperationResult<unknown>>,
+    ) => {
+      const base = statesRef.current.serverId === targetId ? statesRef.current : emptyDetailStates(targetId)
+      const next = { ...base, [key]: nextState } as DetailStates
+      statesRef.current = next
+      setStates(next)
+      return next
+    },
+    [],
+  )
 
   const runDimension = useCallback(
     async <T,>(
       targetId: string,
       seq: number,
       signal: AbortSignal,
-      key: 'probe' | 'service' | 'runtime' | 'configTest' | 'sites' | 'certs',
+      key: DetailDimensionKey,
       invoke: () => Promise<OperationResult<T>>,
+      reportAggregate = false,
     ) => {
-      setStates((prev) =>
-        prev.serverId === targetId
-          ? { ...prev, [key]: { phase: 'loading', data: prev[key].data, error: null, updatedAt: prev[key].updatedAt } }
-          : prev,
-      )
+      const prevDim =
+        statesRef.current.serverId === targetId
+          ? (statesRef.current[key] as AsyncState<OperationResult<unknown>>)
+          : createIdleState<OperationResult<unknown>>()
+      commitDimension(targetId, key, {
+        phase: 'loading',
+        data: prevDim.data,
+        error: null,
+        updatedAt: prevDim.updatedAt,
+      })
       try {
         const res = await invoke()
         if (signal.aborted || seq !== seqRef.current) return
-        setStates((prev) => {
-          if (prev.serverId !== targetId) return prev
-          return {
-            ...prev,
-            [key]: {
-              phase: res.success ? 'success' : 'error',
-              data: res,
-              error: res.success ? null : res.error,
-              updatedAt: res.observedAt,
-            },
-          }
+        const next = commitDimension(targetId, key, {
+          phase: res.success ? 'success' : 'error',
+          data: res,
+          error: res.success ? null : res.error,
+          updatedAt: res.observedAt,
         })
+        if (reportAggregate) {
+          onRecordObservation(summarizeDetailObservation(targetId, next, res.observedAt))
+        }
       } catch (error) {
         if (signal.aborted || seq !== seqRef.current) return
         if (isAbortError(error, signal)) {
-          setStates((prev) =>
-            prev.serverId === targetId ? { ...prev, [key]: { ...prev[key], phase: 'cancelled' } } : prev,
-          )
+          const prev =
+            statesRef.current.serverId === targetId
+              ? (statesRef.current[key] as AsyncState<OperationResult<unknown>>)
+              : createIdleState<OperationResult<unknown>>()
+          const next = commitDimension(targetId, key, { ...prev, phase: 'cancelled' })
+          if (reportAggregate) {
+            onRecordObservation(summarizeDetailObservation(targetId, next, new Date().toISOString()))
+          }
           return
         }
         const message = error instanceof Error ? error.message : '查询失败'
-        setStates((prev) =>
-          prev.serverId === targetId
-            ? {
-                ...prev,
-                [key]: {
-                  phase: 'error',
-                  data: null,
-                  error: { code: 'CONNECTION_FAILED', message },
-                  updatedAt: new Date().toISOString(),
-                },
-              }
-            : prev,
-        )
+        const now = new Date().toISOString()
+        const next = commitDimension(targetId, key, {
+          phase: 'error',
+          data: null,
+          error: { code: 'CONNECTION_FAILED', message },
+          updatedAt: now,
+        })
+        if (reportAggregate) {
+          onRecordObservation(summarizeDetailObservation(targetId, next, now))
+        }
       }
     },
-    [],
+    [commitDimension, onRecordObservation],
   )
 
   const loadAll = useCallback(
@@ -145,7 +240,9 @@ export function ServerDetailPage({
       abortRef.current = controller
       const seq = ++seqRef.current
 
-      setStates(emptyDetailStates(targetId))
+      const fresh = emptyDetailStates(targetId)
+      statesRef.current = fresh
+      setStates(fresh)
 
       await Promise.allSettled([
         runDimension(targetId, seq, controller.signal, 'probe', () =>
@@ -169,19 +266,33 @@ export function ServerDetailPage({
       ])
 
       if (!controller.signal.aborted && seq === seqRef.current) {
-        onRecordObservation({
-          serverId: targetId,
-          source: 'detail',
-          label: '服务器详情',
-          status: 'ok',
-          tone: 'green',
-          summary: '已刷新六维只读快照',
-          observedAt: new Date().toISOString(),
-        })
+        onRecordObservation(
+          summarizeDetailObservation(targetId, statesRef.current, new Date().toISOString()),
+        )
       }
     },
     [onRecordObservation, port, runDimension],
   )
+
+  const cancelRefresh = useCallback(() => {
+    abortRef.current?.abort()
+    const base = statesRef.current
+    if (base.serverId !== serverId) return
+    const mark = <T,>(dim: AsyncState<T>): AsyncState<T> =>
+      dim.phase === 'loading' || dim.phase === 'idle' ? { ...dim, phase: 'cancelled' } : dim
+    const next: DetailStates = {
+      serverId: base.serverId,
+      probe: mark(base.probe),
+      service: mark(base.service),
+      runtime: mark(base.runtime),
+      configTest: mark(base.configTest),
+      sites: mark(base.sites),
+      certs: mark(base.certs),
+    }
+    statesRef.current = next
+    setStates(next)
+    onRecordObservation(summarizeDetailObservation(serverId, next, new Date().toISOString()))
+  }, [onRecordObservation, serverId])
 
   useEffect(() => {
     if (!serverId) return
@@ -191,7 +302,7 @@ export function ServerDetailPage({
     }
   }, [loadAll, serverId])
 
-  const retryOne = (key: 'probe' | 'service' | 'runtime' | 'configTest' | 'sites' | 'certs') => {
+  const retryOne = (key: DetailDimensionKey) => {
     const controller =
       abortRef.current && !abortRef.current.signal.aborted
         ? abortRef.current
@@ -200,33 +311,63 @@ export function ServerDetailPage({
     const seq = seqRef.current
     switch (key) {
       case 'probe':
-        void runDimension(serverId, seq, controller.signal, 'probe', () =>
-          port.probeServer(serverId, controller.signal),
+        void runDimension(
+          serverId,
+          seq,
+          controller.signal,
+          'probe',
+          () => port.probeServer(serverId, controller.signal),
+          true,
         )
         break
       case 'service':
-        void runDimension(serverId, seq, controller.signal, 'service', () =>
-          port.getServiceStatus(serverId, controller.signal),
+        void runDimension(
+          serverId,
+          seq,
+          controller.signal,
+          'service',
+          () => port.getServiceStatus(serverId, controller.signal),
+          true,
         )
         break
       case 'runtime':
-        void runDimension(serverId, seq, controller.signal, 'runtime', () =>
-          port.getRuntimeStatus(serverId, controller.signal),
+        void runDimension(
+          serverId,
+          seq,
+          controller.signal,
+          'runtime',
+          () => port.getRuntimeStatus(serverId, controller.signal),
+          true,
         )
         break
       case 'configTest':
-        void runDimension(serverId, seq, controller.signal, 'configTest', () =>
-          port.getConfigTest(serverId, controller.signal),
+        void runDimension(
+          serverId,
+          seq,
+          controller.signal,
+          'configTest',
+          () => port.getConfigTest(serverId, controller.signal),
+          true,
         )
         break
       case 'sites':
-        void runDimension(serverId, seq, controller.signal, 'sites', () =>
-          port.getSiteList(serverId, controller.signal),
+        void runDimension(
+          serverId,
+          seq,
+          controller.signal,
+          'sites',
+          () => port.getSiteList(serverId, controller.signal),
+          true,
         )
         break
       case 'certs':
-        void runDimension(serverId, seq, controller.signal, 'certs', () =>
-          port.getCertList(serverId, controller.signal),
+        void runDimension(
+          serverId,
+          seq,
+          controller.signal,
+          'certs',
+          () => port.getCertList(serverId, controller.signal),
+          true,
         )
         break
     }
@@ -287,16 +428,23 @@ export function ServerDetailPage({
           ? '不可用'
           : '未检测'
 
+  const configErrorCode = current.configTest.error?.code
+  const configTestFailed =
+    (configData !== null && configData.valid === false) || configErrorCode === 'CONFIG_INVALID'
   const configStripValue =
     current.configTest.phase === 'loading'
       ? '查询中'
-      : configData
-        ? configData.valid
-          ? '通过'
-          : '未通过'
-        : current.configTest.error
-          ? current.configTest.error.code
-          : '未检测'
+      : current.configTest.phase === 'cancelled'
+        ? '已取消'
+        : configData
+          ? configData.valid
+            ? '通过'
+            : '校验未通过'
+          : configErrorCode === 'CONFIG_INVALID'
+            ? '校验未通过'
+            : current.configTest.error
+              ? '无法执行'
+              : '未检测'
 
   const anyLoading =
     current.probe.phase === 'loading' ||
@@ -325,9 +473,15 @@ export function ServerDetailPage({
         actions={
           <>
             <Button onClick={onBackOverview}>返回总览</Button>
-            <Button disabled={!serverId || anyLoading} onClick={() => void loadAll(serverId)}>
-              {anyLoading ? '刷新中...' : '刷新全部'}
-            </Button>
+            {anyLoading ? (
+              <Button icon="stop" onClick={cancelRefresh}>
+                取消刷新
+              </Button>
+            ) : (
+              <Button disabled={!serverId} onClick={() => void loadAll(serverId)}>
+                刷新全部
+              </Button>
+            )}
             <Button variant="primary" icon="pulse" disabled={!serverId} onClick={() => onOpenDiagnosis(serverId)}>
               故障诊断
             </Button>
@@ -368,7 +522,14 @@ export function ServerDetailPage({
               icon: 'ok',
               label: '配置校验',
               value: configStripValue,
-              tone: configData?.valid ? 'green' : configData || current.configTest.error ? 'amber' : 'dim',
+              tone:
+                configData?.valid
+                  ? 'green'
+                  : configTestFailed
+                    ? 'amber'
+                    : current.configTest.error
+                      ? 'red'
+                      : 'dim',
             },
             {
               icon: 'servers',
@@ -622,16 +783,28 @@ export function ServerDetailPage({
               <div className="fh-wb-box">
                 {current.configTest.phase === 'loading' ? (
                   <SkeletonLines rows={2} />
+                ) : current.configTest.phase === 'cancelled' ? (
+                  <StatusDot label="已取消" tone="dim" />
                 ) : current.configTest.phase === 'error' && current.configTest.error ? (
-                  <>
-                    <StatusDot
-                      label={describeError(current.configTest.error.code).title}
-                      tone={describeError(current.configTest.error.code).tone}
-                    />
-                    <p style={{ marginTop: 8 }}>
-                      <code>{current.configTest.error.code}</code> · {current.configTest.error.message}
-                    </p>
-                  </>
+                  current.configTest.error.code === 'CONFIG_INVALID' ? (
+                    <>
+                      <StatusDot label="配置实际校验未通过" tone="amber" />
+                      <p style={{ marginTop: 8 }}>
+                        <code>{current.configTest.error.code}</code> · {current.configTest.error.message}
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <StatusDot
+                        label={`无法执行配置校验（${describeError(current.configTest.error.code).title}）`}
+                        tone={describeError(current.configTest.error.code).tone}
+                      />
+                      <p style={{ marginTop: 8 }}>
+                        <code>{current.configTest.error.code}</code> · {current.configTest.error.message}
+                        。此项表示校验命令未能执行，不代表配置文件存在语法或业务错误。
+                      </p>
+                    </>
+                  )
                 ) : configData ? (
                   <KeyValueList
                     items={[
@@ -639,7 +812,7 @@ export function ServerDetailPage({
                         key: '校验结论',
                         value: (
                           <StatusDot
-                            label={configData.valid ? '通过' : '未通过'}
+                            label={configData.valid ? '通过' : '校验未通过'}
                             tone={configData.valid ? 'green' : 'amber'}
                           />
                         ),

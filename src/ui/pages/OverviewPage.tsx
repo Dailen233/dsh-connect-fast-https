@@ -51,14 +51,16 @@ export function OverviewPage({
     let tested = 0
     let ok = 0
     let issue = 0
+    let cancelled = 0
     for (const s of servers) {
       const obs = observations[s.id]
       if (!obs) continue
       tested++
       if (obs.status === 'ok' || obs.status === 'empty') ok++
+      else if (obs.status === 'cancelled') cancelled++
       else issue++
     }
-    return { total: servers.length, tested, untested: servers.length - tested, ok, issue }
+    return { total: servers.length, tested, untested: servers.length - tested, ok, issue, cancelled }
   }, [observations, servers])
 
   const filtered = useMemo(() => {
@@ -67,7 +69,12 @@ export function OverviewPage({
       const obs = observations[server.id]
       if (group === 'untested' && obs) return false
       if (group === 'ok' && (!obs || (obs.status !== 'ok' && obs.status !== 'empty'))) return false
-      if (group === 'issue' && (!obs || obs.status === 'ok' || obs.status === 'empty')) return false
+      if (
+        group === 'issue' &&
+        (!obs || obs.status === 'ok' || obs.status === 'empty' || obs.status === 'cancelled')
+      ) {
+        return false
+      }
       if (!q) return true
       return `${server.id} ${server.label}`.toLowerCase().includes(q)
     })
@@ -126,9 +133,15 @@ export function OverviewPage({
             ? '查询成功'
             : obs.status === 'empty'
               ? '已扫描无匹配'
-              : obs.status === 'missing'
-                ? '日志源缺失'
-                : '查询失败'
+              : obs.status === 'partial'
+                ? '部分完成'
+                : obs.status === 'missing'
+                  ? '日志源缺失'
+                  : obs.status === 'unknown'
+                    ? '状态未知'
+                    : obs.status === 'cancelled'
+                      ? '已取消'
+                      : '查询失败'
         return <StatusDot label={statusText} tone={obs.tone} />
       },
     },
@@ -139,7 +152,7 @@ export function OverviewPage({
       render: (server) => {
         const obs = observations[server.id]
         if (!obs) return '等待用户查询或巡检'
-        return obs.errorCode ? `${obs.errorCode}` : obs.summary
+        return obs.status === 'error' && obs.errorCode ? `${obs.errorCode}` : obs.summary
       },
     },
     {
@@ -220,7 +233,11 @@ export function OverviewPage({
                 label="已检测"
                 value={counts.tested}
                 unit="个目标"
-                detail="仅统计本会话内实际执行过只读查询的目标"
+                detail={
+                  counts.cancelled > 0
+                    ? `含已取消 ${counts.cancelled} 个（不计入查询成功）`
+                    : '仅统计本会话内实际执行过只读查询的目标'
+                }
               />
               <MetricTile
                 icon="warn"
@@ -228,7 +245,7 @@ export function OverviewPage({
                 label="异常 / 受限"
                 value={counts.issue}
                 unit="个目标"
-                detail="含权限不足、策略拒绝、日志源缺失或连接失败"
+                detail="含部分完成、权限不足、策略拒绝、缺失、未知或失败"
               />
             </div>
 
@@ -243,8 +260,8 @@ export function OverviewPage({
                     options={[
                       { value: 'all', label: `全部 ${counts.total}` },
                       { value: 'untested', label: `未检测 ${counts.untested}` },
-                      { value: 'ok', label: `正常 ${counts.ok}` },
-                      { value: 'issue', label: `异常 ${counts.issue}` },
+                      { value: 'ok', label: `查询成功 ${counts.ok}` },
+                      { value: 'issue', label: `异常 / 受限 ${counts.issue}` },
                     ]}
                   />
                   <SearchInput

@@ -122,15 +122,15 @@ export function createDshLiveDataPort(
       return bridgeUnavailable(serverId)
     }
 
-    // Cross-target bleed guard: reject mismatched server_id instead of rendering wrong data.
-    if (typeof env.server_id === 'string' && env.server_id.length > 0 && env.server_id !== serverId) {
+    // Cross-target bleed guard: require an exact non-empty server_id matching requested target.
+    if (typeof env.server_id !== 'string' || env.server_id.trim().length === 0 || env.server_id !== serverId) {
       return {
         success: false,
         serverId,
         data: null,
         error: {
           code: 'INVALID_ARGUMENT',
-          message: 'response server_id did not match requested target',
+          message: 'response server_id is missing or does not match requested target',
         },
         untrusted: true,
         observedAt: nowIso(),
@@ -208,12 +208,45 @@ export function createDshLiveDataPort(
           error: { code: 'INVALID_ARGUMENT', message: 'logs/query returned non-object data' },
         }
       }
-      const records = Array.isArray(data.records) ? (data.records as LogQueryData['records']) : []
+      if (typeof data.server !== 'string' || data.server !== params.server) {
+        return {
+          ...res,
+          success: false,
+          data: null,
+          error: {
+            code: 'INVALID_ARGUMENT',
+            message: 'logs/query response server is missing or mismatched',
+          },
+        }
+      }
+      if ((data.action !== 'access' && data.action !== 'error') || data.action !== params.action) {
+        return {
+          ...res,
+          success: false,
+          data: null,
+          error: {
+            code: 'INVALID_ARGUMENT',
+            message: 'logs/query response action is missing or mismatched',
+          },
+        }
+      }
+      if (!Array.isArray(data.records)) {
+        return {
+          ...res,
+          success: false,
+          data: null,
+          error: {
+            code: 'INVALID_ARGUMENT',
+            message: 'logs/query response records must be an array',
+          },
+        }
+      }
+      const records = data.records as LogQueryData['records']
       return {
         ...res,
         data: {
-          server: typeof data.server === 'string' ? data.server : params.server,
-          action: data.action === 'error' ? 'error' : 'access',
+          server: data.server,
+          action: data.action,
           records,
           returned_count: typeof data.returned_count === 'number' ? data.returned_count : records.length,
           source_state:

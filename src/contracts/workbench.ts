@@ -94,7 +94,7 @@ export interface ServerObservation {
   serverId: string
   source: 'logs' | 'patrol' | 'probe' | 'detail' | 'diagnosis'
   label: string
-  status: 'ok' | 'empty' | 'missing' | 'error'
+  status: 'ok' | 'empty' | 'missing' | 'unknown' | 'partial' | 'cancelled' | 'error'
   tone: StatusTone
   summary: string
   errorCode?: string
@@ -270,6 +270,50 @@ export interface LogQueryData {
 export interface LogQuerySnapshot {
   params: LogQueryParams
   result: OperationResult<LogQueryData>
+}
+
+export type PatrolItemPhase =
+  | 'queued'
+  | 'running'
+  | 'success'
+  | 'empty'
+  | 'missing'
+  | 'unknown'
+  | 'error'
+  | 'cancelled'
+
+export interface PatrolItemState {
+  serverId: string
+  phase: PatrolItemPhase
+  summary: string
+  params: LogQueryParams
+  result: OperationResult<LogQueryData> | null
+  errorCode?: string
+  errorMessage?: string
+  returnedCount?: number
+  truncated?: boolean
+  updatedAt?: string
+}
+
+export interface PatrolRun {
+  kind: LogKind
+  since: LogSince
+  limit: number
+  concurrency: number
+  running: boolean
+  cancelled: boolean
+  items: PatrolItemState[]
+}
+
+export interface LogsNavIntent {
+  mode: 'snapshot' | 'query'
+  serverId: string
+  kind: LogKind
+  since: LogSince
+  limit?: number
+  snapshot?: LogQuerySnapshot | null
+  cancelled?: boolean
+  nonce: number
 }
 
 export interface WorkbenchDataPort {

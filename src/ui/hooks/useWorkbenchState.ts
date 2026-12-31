@@ -15,6 +15,9 @@ import {
   type LogKind,
   type LogQuerySnapshot,
   type LogSince,
+  type LogsNavIntent,
+  type PatrolItemState,
+  type PatrolRun,
   type ServerListSnapshot,
   type ServerObservation,
   type WorkbenchDataPort,
@@ -23,15 +26,10 @@ import {
   type WorkbenchThemeMode,
 } from '../../contracts/workbench'
 
+export type { LogsNavIntent }
+
 export interface DrawerContentState {
   kind: 'prefs' | 'scope'
-}
-
-export interface LogsNavIntent {
-  serverId: string
-  kind: LogKind
-  since: LogSince
-  nonce: number
 }
 
 const DEFAULT_PREFS: WorkbenchDisplayPrefs = {
@@ -55,9 +53,19 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
   const [observations, setObservations] = useState<Record<string, ServerObservation>>({})
   const [activeLogSnapshot, setActiveLogSnapshot] = useState<LogQuerySnapshot | null>(null)
 
+  // Persisted Patrol state across page transitions (e.g. viewing a snapshot in Logs and returning).
+  const [patrolSelection, setPatrolSelection] = useState<ReadonlySet<string>>(() => new Set())
+  const [patrolKind, setPatrolKind] = useState<LogKind>('access')
+  const [patrolSince, setPatrolSince] = useState<LogSince>('30m')
+  const [patrolLimit, setPatrolLimit] = useState<number>(50)
+  const [patrolConcurrency, setPatrolConcurrency] = useState<number>(2)
+  const [patrolRun, setPatrolRun] = useState<PatrolRun | null>(null)
+
   const serversAbortRef = useRef<AbortController | null>(null)
   const serversSeqRef = useRef(0)
   const intentNonceRef = useRef(0)
+  const patrolAbortRef = useRef<AbortController | null>(null)
+  const patrolRunIdRef = useRef(0)
 
   const refreshServers = useCallback(async () => {
     serversAbortRef.current?.abort()
@@ -111,6 +119,7 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
     void refreshServers()
     return () => {
       serversAbortRef.current?.abort()
+      patrolAbortRef.current?.abort()
     }
   }, [refreshServers])
 
@@ -121,8 +130,13 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
   const resolvedTheme: WorkbenchThemeMode =
     prefs.themePreference === 'host' ? hostTheme : prefs.themePreference
 
+  const consumeLogsIntent = useCallback((nonce: number) => {
+    setLogsIntent((prev) => (prev && prev.nonce === nonce ? null : prev))
+  }, [])
+
   const navigate = useCallback((nextPage: WorkbenchPageId, fromPage?: WorkbenchPageId) => {
     setDrawer(null)
+    setLogsIntent(null)
     setPreviousPage(fromPage ?? null)
     setPage(nextPage)
   }, [])
@@ -132,14 +146,42 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
       setDrawer(null)
       setServerId(targetId)
       setPreviousPage(fromPage ?? null)
-      setLogsIntent({ serverId: targetId, kind, since, nonce: ++intentNonceRef.current })
+      setLogsIntent({
+        mode: 'query',
+        serverId: targetId,
+        kind,
+        since,
+        nonce: ++intentNonceRef.current,
+      })
       setPage('logs')
     },
     [],
   )
 
+  const openPatrolResult = useCallback((item: PatrolItemState) => {
+    setDrawer(null)
+    setServerId(item.serverId)
+    setPreviousPage('patrol')
+    const snapshot: LogQuerySnapshot | null = item.result
+      ? { params: item.params, result: item.result }
+      : null
+    setActiveLogSnapshot(snapshot)
+    setLogsIntent({
+      mode: 'snapshot',
+      serverId: item.serverId,
+      kind: item.params.action,
+      since: item.params.since,
+      limit: item.params.limit,
+      snapshot,
+      cancelled: item.phase === 'cancelled',
+      nonce: ++intentNonceRef.current,
+    })
+    setPage('logs')
+  }, [])
+
   const openServerDetail = useCallback((targetId: string, fromPage?: WorkbenchPageId) => {
     setDrawer(null)
+    setLogsIntent(null)
     setServerId(targetId)
     setPreviousPage(fromPage ?? 'overview')
     setPage('detail')
@@ -147,6 +189,7 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
 
   const openDiagnosis = useCallback((targetId: string, fromPage?: WorkbenchPageId) => {
     setDrawer(null)
+    setLogsIntent(null)
     setServerId(targetId)
     setPreviousPage(fromPage ?? 'overview')
     setPage('diagnosis')
@@ -154,6 +197,7 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
 
   const openSettings = useCallback((focusServerId?: string) => {
     setDrawer(null)
+    setLogsIntent(null)
     if (focusServerId) setSelectedSettingsId(focusServerId)
     setPage('settings')
   }, [])
@@ -178,11 +222,26 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
     recordObservation,
     activeLogSnapshot,
     setActiveLogSnapshot,
+    patrolSelection,
+    setPatrolSelection,
+    patrolKind,
+    setPatrolKind,
+    patrolSince,
+    setPatrolSince,
+    patrolLimit,
+    setPatrolLimit,
+    patrolConcurrency,
+    setPatrolConcurrency,
+    patrolRun,
+    setPatrolRun,
+    patrolAbortRef,
+    patrolRunIdRef,
     page,
     previousPage,
     serverId,
     setServerId,
     logsIntent,
+    consumeLogsIntent,
     prefs,
     resolvedTheme,
     drawer,
@@ -191,6 +250,7 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
     setSelectedSettingsId,
     navigate,
     openLogs,
+    openPatrolResult,
     openServerDetail,
     openDiagnosis,
     openSettings,

@@ -18,7 +18,7 @@ export function DetailDrawer({
   children: ReactNode
 }) {
   useEffect(() => {
-    if (!open) return
+    if (!open || typeof window === 'undefined') return
     const handleKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') onClose()
     }

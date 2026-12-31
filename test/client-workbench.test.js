@@ -304,8 +304,8 @@ test('CLIENT-06 all six pages render cleanly in live mode without demo data blee
 
     export const pages = {
       overview: renderToStaticMarkup(<OverviewPage dataMode="live" serversState={serversState} observations={{}} timezone="cst" onRefresh={noop} onNewPatrol={noop} onOpenDetail={noop} onOpenLogs={noop} />),
-      patrol: renderToStaticMarkup(<PatrolPage port={port} servers={servers} timezone="cst" onRecordObservation={noop} onOpenLogs={noop} />),
-      logs: renderToStaticMarkup(<LogsPage port={port} servers={servers} serverId="live-a" onChangeServer={noop} logsIntent={null} timezone="cst" previousPage={null} onBack={noop} onOpenDetail={noop} onOpenDiagnosis={noop} onOpenScopeDrawer={noop} onSnapshotChange={noop} onRecordObservation={noop} />),
+      patrol: renderToStaticMarkup(<PatrolPage port={port} servers={servers} timezone="cst" selection={new Set()} onSelectionChange={noop} kind="access" onKindChange={noop} since="30m" onSinceChange={noop} limit={50} onLimitChange={noop} concurrency={2} onConcurrencyChange={noop} run={null} onRunChange={noop} abortRef={{ current: null }} runIdRef={{ current: 0 }} onRecordObservation={noop} onOpenPatrolResult={noop} />),
+      logs: renderToStaticMarkup(<LogsPage port={port} servers={servers} serverId="live-a" onChangeServer={noop} logsIntent={null} onConsumeLogsIntent={noop} activeLogSnapshot={null} timezone="cst" previousPage={null} onBack={noop} onOpenDetail={noop} onOpenDiagnosis={noop} onOpenScopeDrawer={noop} onSnapshotChange={noop} onRecordObservation={noop} />),
       diagnosis: renderToStaticMarkup(<DiagnosisPage port={port} servers={servers} serverId="live-a" onChangeServer={noop} timezone="cst" onOpenDetail={noop} onOpenLogs={noop} onRecordObservation={noop} />),
       detail: renderToStaticMarkup(<ServerDetailPage port={port} servers={servers} serverId="live-a" onChangeServer={noop} timezone="cst" onBackOverview={noop} onOpenDiagnosis={noop} onOpenLogs={noop} onOpenSettings={noop} onRecordObservation={noop} />),
       settings: renderToStaticMarkup(<SettingsPage port={port} servers={servers} hostInfo={hostInfo} selectedId="live-a" onSelect={noop} onOpenDetail={noop} onOpenPrefsDrawer={noop} onRecordObservation={noop} />),
@@ -455,7 +455,7 @@ test('CLIENT-07 aligns official V1.7.1 runtime.status fields and logs truncation
     const servers = [{ id: 'live-a', label: 'Node A', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } }]
     const noop = () => {}
     export const html = renderToStaticMarkup(
-      <LogsPage port={createDshLiveDataPort(() => undefined)} servers={servers} serverId="live-a" onChangeServer={noop} logsIntent={null} timezone="cst" previousPage={null} onBack={noop} onOpenDetail={noop} onOpenDiagnosis={noop} onOpenScopeDrawer={noop} onSnapshotChange={noop} onRecordObservation={noop} />
+      <LogsPage port={createDshLiveDataPort(() => undefined)} servers={servers} serverId="live-a" onChangeServer={noop} logsIntent={null} onConsumeLogsIntent={noop} activeLogSnapshot={null} timezone="cst" previousPage={null} onBack={noop} onOpenDetail={noop} onOpenDiagnosis={noop} onOpenScopeDrawer={noop} onSnapshotChange={noop} onRecordObservation={noop} />
     )
   `, ['access', '24h', 200, '', '', 'success', truncatedSnapshot])
 
@@ -467,4 +467,680 @@ test('CLIENT-07 aligns official V1.7.1 runtime.status fields and logs truncation
   const diagSource = readFileSync(join(root, 'src/ui/pages/DiagnosisPage.tsx'), 'utf8')
   assert.match(diagSource, /res\.data\.state/)
   assert.match(diagSource, /res\.data\.requests\?\.total/)
+})
+
+/**
+ * Lightweight tree-keyed React function-component harness (zero extra deps)
+ * supporting `useState`, `useEffect` + cleanup, `useCallback`, `useMemo`, `useRef`
+ * so tests can mount real components, trigger clicks/changes, unmount, and remount.
+ */
+async function createInteractiveHarness(entryContents) {
+  let activeInstance = null
+  const instances = new Map()
+  let pendingEffects = []
+  let mountedPaths = new Set()
+  let dirty = false
+  let rootFactory = null
+  let lastTree = null
+
+  function depsChanged(prev, next) {
+    if (!prev || !next) return true
+    if (prev.length !== next.length) return true
+    for (let i = 0; i < prev.length; i++) {
+      if (!Object.is(prev[i], next[i])) return true
+    }
+    return false
+  }
+
+  function getInstance(path, type) {
+    let inst = instances.get(path)
+    if (!inst || inst.type !== type) {
+      if (inst) {
+        for (const eff of inst.effects) {
+          if (eff && typeof eff.cleanup === 'function') eff.cleanup()
+        }
+      }
+      inst = { type, hooks: [], effects: [] }
+      instances.set(path, inst)
+    }
+    inst.hookIndex = 0
+    return inst
+  }
+
+  function createReactShim() {
+    return {
+      ...React,
+      useState(initial) {
+        const inst = activeInstance
+        const idx = inst.hookIndex++
+        if (!(idx in inst.hooks)) {
+          inst.hooks[idx] = typeof initial === 'function' ? initial() : initial
+        }
+        const setState = (next) => {
+          const prev = inst.hooks[idx]
+          const value = typeof next === 'function' ? next(prev) : next
+          if (!Object.is(prev, value)) {
+            inst.hooks[idx] = value
+            dirty = true
+          }
+        }
+        return [inst.hooks[idx], setState]
+      },
+      useRef(initial) {
+        const inst = activeInstance
+        const idx = inst.hookIndex++
+        if (!(idx in inst.hooks)) inst.hooks[idx] = { current: initial }
+        return inst.hooks[idx]
+      },
+      useCallback(fn, deps) {
+        const inst = activeInstance
+        const idx = inst.hookIndex++
+        const prev = inst.hooks[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          inst.hooks[idx] = { fn, deps }
+        }
+        return inst.hooks[idx].fn
+      },
+      useMemo(fn, deps) {
+        const inst = activeInstance
+        const idx = inst.hookIndex++
+        const prev = inst.hooks[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          inst.hooks[idx] = { value: fn(), deps }
+        }
+        return inst.hooks[idx].value
+      },
+      useEffect(fn, deps) {
+        const inst = activeInstance
+        const idx = inst.hookIndex++
+        const prev = inst.effects[idx]
+        if (!prev || depsChanged(prev.deps, deps)) {
+          pendingEffects.push({ inst, idx, fn, deps, prevCleanup: prev?.cleanup })
+        }
+      },
+    }
+  }
+
+  const reactShim = createReactShim()
+  const result = await build({
+    stdin: { contents: entryContents, resolveDir: root, loader: 'tsx' },
+    bundle: true,
+    write: false,
+    format: 'cjs',
+    platform: 'node',
+    jsx: 'automatic',
+    external: ['react', 'react-dom/server', 'react/jsx-runtime'],
+  })
+
+  const customRequire = (spec) => {
+    if (spec === 'react') return reactShim
+    if (spec === 'react/jsx-runtime') {
+      return {
+        ...JsxRuntime,
+        jsx: (type, props, key) => JsxRuntime.jsx(type, props, key),
+        jsxs: (type, props, key) => JsxRuntime.jsxs(type, props, key),
+      }
+    }
+    return require(spec)
+  }
+
+  const mod = { exports: {} }
+  new Function('require', 'module', 'exports', result.outputFiles[0].text)(customRequire, mod, mod.exports)
+
+  function renderNode(node, path, nextMounted) {
+    if (node === null || node === undefined || typeof node === 'boolean') return null
+    if (typeof node === 'string' || typeof node === 'number') return String(node)
+    if (Array.isArray(node)) {
+      return node.map((child, i) => renderNode(child, `${path}[${i}]`, nextMounted))
+    }
+    if (typeof node !== 'object' || !node.$$typeof) return null
+    if (node.type === React.Fragment) {
+      return renderNode(node.props?.children, `${path}.F`, nextMounted)
+    }
+    if (typeof node.type === 'function') {
+      const key = node.key != null ? String(node.key) : node.type.name || 'Anon'
+      const compPath = `${path}/${key}`
+      nextMounted.add(compPath)
+      const inst = getInstance(compPath, node.type)
+      const prevActive = activeInstance
+      activeInstance = inst
+      let output
+      try {
+        output = node.type(node.props || {})
+      } finally {
+        activeInstance = prevActive
+      }
+      return renderNode(output, compPath, nextMounted)
+    }
+    return {
+      type: node.type,
+      props: node.props || {},
+      children: renderNode(node.props?.children, `${path}.${String(node.type)}`, nextMounted),
+    }
+  }
+
+  async function flush(ticks = 6) {
+    for (let i = 0; i < ticks; i++) {
+      dirty = false
+      pendingEffects = []
+      const nextMounted = new Set()
+      lastTree = renderNode(rootFactory(), 'root', nextMounted)
+
+      for (const oldPath of [...mountedPaths]) {
+        if (!nextMounted.has(oldPath)) {
+          const inst = instances.get(oldPath)
+          if (inst) {
+            for (const eff of inst.effects) {
+              if (eff && typeof eff.cleanup === 'function') eff.cleanup()
+            }
+          }
+          instances.delete(oldPath)
+        }
+      }
+      mountedPaths = nextMounted
+
+      const toRun = pendingEffects
+      pendingEffects = []
+      for (const item of toRun) {
+        if (typeof item.prevCleanup === 'function') item.prevCleanup()
+        const cleanup = item.fn()
+        item.inst.effects[item.idx] = { deps: item.deps, cleanup }
+      }
+
+      await new Promise((r) => setImmediate(r))
+      if (!dirty && pendingEffects.length === 0) break
+    }
+    return lastTree
+  }
+
+  function collectText(node) {
+    if (node == null) return ''
+    if (typeof node === 'string') return node
+    if (Array.isArray(node)) return node.map(collectText).join('')
+    return collectText(node.children)
+  }
+
+  function findAll(node, pred, acc = []) {
+    if (!node || typeof node === 'string') return acc
+    if (Array.isArray(node)) {
+      for (const child of node) findAll(child, pred, acc)
+      return acc
+    }
+    if (pred(node)) acc.push(node)
+    findAll(node.children, pred, acc)
+    return acc
+  }
+
+  return {
+    exports: mod.exports,
+    async mount(factory) {
+      rootFactory = factory
+      await flush()
+    },
+    async flush() {
+      await flush()
+    },
+    text() {
+      return collectText(lastTree)
+    },
+    findButton(label) {
+      const btn = findAll(lastTree, (n) => n.type === 'button' && collectText(n).includes(label) && !n.props.disabled)[0]
+      assert.ok(btn, `Button "${label}" not found in tree`)
+      return btn
+    },
+    findAllButtons(label) {
+      return findAll(lastTree, (n) => n.type === 'button' && collectText(n).includes(label))
+    },
+    findCheckboxes() {
+      return findAll(lastTree, (n) => n.type === 'input' && n.props.type === 'checkbox')
+    },
+    findByAria(label) {
+      return findAll(lastTree, (n) => n.props?.['aria-label'] === label)[0]
+    },
+    async click(node) {
+      assert.ok(node?.props?.onClick, 'Target element has no onClick')
+      node.props.onClick({ stopPropagation() {}, preventDefault() {} })
+      await flush()
+    },
+    async setChecked(node, checked) {
+      assert.ok(node?.props?.onChange, 'Target checkbox has no onChange')
+      node.props.onChange({ target: { checked } })
+      await flush()
+    },
+  }
+}
+
+test('CLIENT-08 unknown + 0 records never renders as empty and counts as restricted/unknown', async () => {
+  const servers = [
+    { id: 's-unk', label: 'Unknown Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  const hostInfo = { pluginName: 'dsh-connect-fast-https', pluginVersion: '0.0.1', nodeVersion: 'v24.22.3', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 }
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: hostInfo } },
+    async queryLogs(params) {
+      return {
+        success: true,
+        serverId: params.server,
+        data: {
+          server: params.server,
+          action: params.action,
+          records: [],
+          returned_count: 0,
+          source_state: 'unknown',
+          range_complete: false,
+          scan_truncated: false,
+          output_truncated: false,
+          limit_truncated: false,
+          record_truncated: false,
+          context_truncated: false,
+          truncated: false,
+          warnings: [],
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T08:00:00Z',
+      }
+    },
+    async probeServer() { throw new Error('unused') },
+    async getServiceStatus() { throw new Error('unused') },
+    async getRuntimeStatus() { throw new Error('unused') },
+    async getConfigTest() { throw new Error('unused') },
+    async getConfigShow() { throw new Error('unused') },
+    async getSiteList() { throw new Error('unused') },
+    async getCertList() { throw new Error('unused') },
+    async checkCert() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`
+    export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'
+  `)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+
+  // Patrol unknown + 0 records
+  await h.click(h.findButton('多机巡检'))
+  await h.setChecked(h.findByAria('s-unk'), true)
+  await h.click(h.findButton('开始巡检'))
+  const patrolText = h.text()
+  assert.doesNotMatch(patrolText, /正常 \/ 无匹配/)
+  assert.match(patrolText, /查询成功（含无匹配） 0/)
+  assert.match(patrolText, /异常 \/ 缺失 \/ 未知 1/)
+  assert.match(patrolText, /状态未知/)
+
+  // Overview counts unknown as issue/restricted (not ok)
+  await h.click(h.findButton('服务器总览'))
+  const ovText = h.text()
+  assert.match(ovText, /查询成功 0/)
+  assert.match(ovText, /异常 \/ 受限 1/)
+  assert.match(ovText, /状态未知/)
+
+  // Reuse patrol snapshot in LogsPage — must render unknown, NEVER empty
+  await h.click(h.findButton('多机巡检'))
+  await h.click(h.findButton('查看结果'))
+  const logsText = h.text()
+  assert.match(logsText, /日志源状态未知（unknown）/)
+  assert.match(logsText, /source_state: unknown/)
+  assert.doesNotMatch(logsText, /扫描范围内无匹配记录（empty）/)
+})
+
+test('CLIENT-09 detail & diagnosis aggregate all-fail, partial, cancel, and config/failure separation', async () => {
+  const servers = [
+    { id: 's-fail', label: 'Fail Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+    { id: 's-part', label: 'Partial Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  const hostInfo = { pluginName: 'dsh-connect-fast-https', pluginVersion: '0.0.1', nodeVersion: 'v24.22.3', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 }
+  const failRes = (id, code, message = code) => ({
+    success: false,
+    serverId: id,
+    data: null,
+    error: { code, message },
+    untrusted: true,
+    observedAt: '2026-12-31T08:00:00Z',
+  })
+  const okRes = (id, data) => ({
+    success: true,
+    serverId: id,
+    data,
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T08:00:00Z',
+  })
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: hostInfo } },
+    async probeServer(id) { return id === 's-fail' ? failRes(id, 'CONNECTION_FAILED') : okRes(id, { cli_version: 'V1.7.1', server_version: 'V1.7.1' }) },
+    async getServiceStatus(id) { return failRes(id, 'COMMAND_NOT_ALLOWED', 'policy denied') },
+    async getRuntimeStatus(id) { return id === 's-fail' ? failRes(id, 'CONNECTION_FAILED') : okRes(id, { state: 'running', pid: 10 }) },
+    async getConfigTest(id) { return failRes(id, 'CONNECTION_FAILED', 'ssh broken') },
+    async getSiteList(id) { return id === 's-fail' ? failRes(id, 'CONNECTION_FAILED') : okRes(id, { sites: [] }) },
+    async getCertList(id) { return id === 's-fail' ? failRes(id, 'CONNECTION_FAILED') : okRes(id, { certificates: [] }) },
+    async queryLogs(p) { return failRes(p.server, 'CONNECTION_FAILED', 'transport lost') },
+    async getConfigShow(id) { return failRes(id, 'CONNECTION_FAILED') },
+    async checkCert(id) { return failRes(id, 'CONNECTION_FAILED') },
+  }
+
+  const h = await createInteractiveHarness(`
+    export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'
+  `)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+
+  // Detail all-fail on s-fail
+  await h.click(h.findAllButtons('详情')[0])
+  assert.match(h.text(), /无法执行配置校验/)
+  assert.doesNotMatch(h.text(), /配置实际校验未通过/)
+  await h.click(h.findButton('返回总览'))
+  assert.match(h.text(), /查询失败/)
+
+  // Detail partial on s-part
+  await h.click(h.findAllButtons('详情')[1])
+  await h.click(h.findButton('返回总览'))
+  assert.match(h.text(), /部分完成/)
+
+  // Diagnosis on s-fail: CONNECTION_FAILED must NOT appear under 权限或执行策略拒绝
+  await h.click(h.findAllButtons('详情')[0])
+  await h.click(h.findButton('故障诊断'))
+  await h.click(h.findButton('开始诊断'))
+  const diagText = h.text()
+  assert.match(diagText, /查询失败（通信 \/ 执行异常）/)
+  assert.match(diagText, /无法执行/)
+  // Only serviceStatus (COMMAND_NOT_ALLOWED) is in denials -> count 1, NOT 5
+  assert.match(diagText, /权限 \/ 策略拒绝1项/)
+  await h.click(h.findButton('服务器总览'))
+  assert.match(h.text(), /查询失败/)
+})
+
+test('CLIENT-10 diagnosis avoids fake 0 502s, keeps truncations/warnings, and guards redacted/unconfirmed hosts', async () => {
+  const servers = [
+    { id: 's-diag', label: 'Diag Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  const hostInfo = { pluginName: 'dsh-connect-fast-https', pluginVersion: '0.0.1', nodeVersion: 'v24.22.3', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 }
+  let accessMode = 'ok'
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: hostInfo } },
+    async getServiceStatus(id) { return { success: true, serverId: id, data: { status: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T08:00:00Z' } },
+    async getRuntimeStatus(id) { return { success: true, serverId: id, data: { state: 'running', pid: 1 }, error: null, untrusted: true, observedAt: '2026-12-31T08:00:00Z' } },
+    async getConfigTest(id) { return { success: true, serverId: id, data: { valid: true }, error: null, untrusted: true, observedAt: '2026-12-31T08:00:00Z' } },
+    async queryLogs(p) {
+      if (p.action === 'access' && accessMode === 'denied') {
+        return { success: false, serverId: p.server, data: null, error: { code: 'PERMISSION_DENIED', message: 'no read' }, untrusted: true, observedAt: '2026-12-31T08:00:00Z' }
+      }
+      if (p.action === 'access') {
+        return {
+          success: true,
+          serverId: p.server,
+          data: {
+            server: p.server,
+            action: 'access',
+            records: [
+              { time: '2026-12-31T07:00:00Z', status: 502, method: 'GET', path: '/a', host: '[redacted-ip]' },
+              { time: '2026-12-31T07:00:00Z', status: 502, method: 'GET', path: '/b', host: 'app.example.test' },
+            ],
+            returned_count: 2,
+            source_state: 'scanned',
+            range_complete: true,
+            scan_truncated: true,
+            output_truncated: false,
+            limit_truncated: false,
+            record_truncated: true,
+            context_truncated: false,
+            truncated: true,
+            warnings: ['SYNTH_WARNING_MARKER'],
+          },
+          error: null,
+          untrusted: true,
+          observedAt: '2026-12-31T08:00:00Z',
+        }
+      }
+      return {
+        success: true,
+        serverId: p.server,
+        data: {
+          server: p.server,
+          action: 'error',
+          records: [
+            { time: '2026-12-31T07:00:00Z', level: 'error', message: 'upstream err 1', host: '[redacted-ip]' },
+            { time: '2026-12-31T07:10:00Z', level: 'error', message: 'upstream err 2', host: 'app.example.test' },
+          ],
+          returned_count: 2,
+          source_state: 'scanned',
+          range_complete: true,
+          scan_truncated: false,
+          output_truncated: false,
+          limit_truncated: false,
+          record_truncated: false,
+          context_truncated: false,
+          truncated: false,
+          warnings: [],
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T08:00:00Z',
+      }
+    },
+    async probeServer() { throw new Error('unused') },
+    async getConfigShow() { throw new Error('unused') },
+    async getSiteList() { throw new Error('unused') },
+    async getCertList() { throw new Error('unused') },
+    async checkCert() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`
+    export { DiagnosisPage } from './src/ui/pages/DiagnosisPage.tsx'
+  `)
+  await h.mount(() =>
+    React.createElement(h.exports.DiagnosisPage, {
+      port,
+      servers,
+      serverId: 's-diag',
+      onChangeServer() {},
+      timezone: 'cst',
+      onOpenDetail() {},
+      onOpenLogs() {},
+      onRecordObservation() {},
+    }),
+  )
+
+  // Case 1: uncheck accessLogs -> 502 must be 未查询, NOT 0 条
+  await h.setChecked(h.findCheckboxes()[3], false)
+  await h.click(h.findButton('开始诊断'))
+  assert.match(h.text(), /502 请求 \(样本\)未查询/)
+  assert.doesNotMatch(h.text(), /502 请求 \(样本\)0条/)
+
+  // Case 2: re-check accessLogs with scan_truncated + record_truncated + warning + redacted/distant host
+  await h.setChecked(h.findCheckboxes()[3], true)
+  await h.click(h.findButton('开始诊断'))
+  let t = h.text()
+  assert.match(t, /扫描上限 scan_truncated/)
+  assert.match(t, /单行截断 record_truncated/)
+  assert.match(t, /SYNTH_WARNING_MARKER/)
+  assert.match(t, /日志时间覆盖不完整/)
+  assert.match(t, /脱敏或缺失，不能作为真实域名关联依据/)
+  await h.click(h.findButton('/b'))
+  t = h.text()
+  assert.match(t, /可能存在同域线索/)
+  assert.match(t, /未确认时间接近/)
+
+  // Case 3: accessLogs denied -> 502 shows 权限/策略拒绝, NOT 0 条; coverage NOT 完整
+  accessMode = 'denied'
+  await h.click(h.findButton('开始诊断'))
+  t = h.text()
+  assert.match(t, /权限\/策略拒绝/)
+  assert.doesNotMatch(t, /502 请求 \(样本\)0条/)
+  assert.doesNotMatch(t, /日志时间覆盖完整/)
+})
+
+test('CLIENT-11 patrol snapshot reuse triggers zero extra RPC on view, drawer, theme toggle, and return', async () => {
+  const servers = [
+    { id: 'p-ok', label: 'OK Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+    { id: 'p-deny', label: 'Deny Node', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  const hostInfo = { pluginName: 'dsh-connect-fast-https', pluginVersion: '0.0.1', nodeVersion: 'v24.22.3', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 }
+  let queryCalls = 0
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: hostInfo } },
+    async queryLogs(params) {
+      queryCalls++
+      if (params.server === 'p-deny') {
+        return { success: false, serverId: params.server, data: null, error: { code: 'PERMISSION_DENIED', message: 'denied by uid' }, untrusted: true, observedAt: '2026-12-31T08:00:00Z' }
+      }
+      return {
+        success: true,
+        serverId: params.server,
+        data: {
+          server: params.server,
+          action: params.action,
+          records: [{ time: '2026-12-31T07:50:00Z', status: 502, method: 'GET', path: '/snap', host: 'snap.example' }],
+          returned_count: 1,
+          source_state: 'scanned',
+          range_complete: true,
+          scan_truncated: false,
+          output_truncated: false,
+          limit_truncated: false,
+          record_truncated: false,
+          context_truncated: false,
+          truncated: false,
+          warnings: [],
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T08:00:00Z',
+      }
+    },
+    async probeServer() { throw new Error('unused') },
+    async getServiceStatus() { throw new Error('unused') },
+    async getRuntimeStatus() { throw new Error('unused') },
+    async getConfigTest() { throw new Error('unused') },
+    async getConfigShow() { throw new Error('unused') },
+    async getSiteList() { throw new Error('unused') },
+    async getCertList() { throw new Error('unused') },
+    async checkCert() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`
+    export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'
+  `)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+
+  await h.click(h.findButton('多机巡检'))
+  await h.setChecked(h.findByAria('p-ok'), true)
+  await h.setChecked(h.findByAria('p-deny'), true)
+  await h.click(h.findButton('开始巡检'))
+  assert.equal(queryCalls, 2)
+
+  // View OK snapshot -> open scope drawer -> close -> toggle theme -> return to patrol
+  await h.click(h.findAllButtons('查看结果')[0])
+  assert.match(h.text(), /\/snap/)
+  await h.click(h.findAllButtons('查询范围')[0])
+  assert.match(h.text(), /scanned/)
+  await h.click(h.findByAria('关闭'))
+  await h.click(h.findByAria('切换至深色主题'))
+  await h.click(h.findButton('返回多机巡检'))
+  assert.match(h.text(), /巡检完成/)
+  assert.equal(queryCalls, 2)
+
+  // View DENIED snapshot -> must NOT auto-retry
+  await h.click(h.findAllButtons('查看结果')[1])
+  assert.match(h.text(), /PERMISSION_DENIED/)
+  assert.equal(queryCalls, 2)
+
+  // Only explicit retry sends a new RPC
+  await h.click(h.findButton('重新查询'))
+  assert.equal(queryCalls, 3)
+})
+
+test('CLIENT-12 one-shot LogsNavIntent is never re-consumed after leaving and returning to LogsPage', async () => {
+  const servers = [
+    { id: 'n-1', label: 'Node 1', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  const hostInfo = { pluginName: 'dsh-connect-fast-https', pluginVersion: '0.0.1', nodeVersion: 'v24.22.3', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 }
+  let queryCalls = 0
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: hostInfo } },
+    async queryLogs(params) {
+      queryCalls++
+      return {
+        success: true,
+        serverId: params.server,
+        data: {
+          server: params.server,
+          action: params.action,
+          records: [{ time: '2026-12-31T07:50:00Z', status: 200, method: 'GET', path: '/once', host: 'once.example' }],
+          returned_count: 1,
+          source_state: 'scanned',
+          range_complete: true,
+          scan_truncated: false,
+          output_truncated: false,
+          limit_truncated: false,
+          record_truncated: false,
+          context_truncated: false,
+          truncated: false,
+          warnings: [],
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T08:00:00Z',
+      }
+    },
+    async probeServer() { throw new Error('unused') },
+    async getServiceStatus() { throw new Error('unused') },
+    async getRuntimeStatus() { throw new Error('unused') },
+    async getConfigTest() { throw new Error('unused') },
+    async getConfigShow() { throw new Error('unused') },
+    async getSiteList() { throw new Error('unused') },
+    async getCertList() { throw new Error('unused') },
+    async checkCert() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`
+    export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'
+  `)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+
+  // Click table row action "日志中心" (creates one-shot query intent)
+  await h.click(h.findAllButtons('日志中心').find((b) => !b.props.className?.includes('nav')))
+  assert.equal(queryCalls, 1)
+  assert.match(h.text(), /\/once/)
+
+  // Switch away to Overview and return via top nav to LogsPage
+  await h.click(h.findButton('服务器总览'))
+  await h.click(h.findAllButtons('日志中心').find((b) => b.props.className?.includes('nav')))
+  assert.equal(queryCalls, 1)
+  assert.match(h.text(), /\/once/)
+})
+
+test('CLIENT-13 createDshLiveDataPort rejects missing/mismatched server_id, data.server, data.action, and records', async () => {
+  const { createDshLiveDataPort } = await compileTestModule(`
+    export { createDshLiveDataPort } from './src/adapters/dsh/live-data.ts'
+  `)
+
+  const cases = [
+    { name: 'missing server_id', value: { success: true, data: { cli_version: 'V1.7.1' }, untrusted: true }, op: 'probe' },
+    { name: 'empty server_id', value: { success: true, server_id: '', data: { cli_version: 'V1.7.1' }, untrusted: true }, op: 'probe' },
+    { name: 'mismatched server_id', value: { success: true, server_id: 'other', data: { cli_version: 'V1.7.1' }, untrusted: true }, op: 'probe' },
+    { name: 'missing data.server', value: { success: true, server_id: 's1', data: { action: 'access', records: [] }, untrusted: true }, op: 'logs' },
+    { name: 'mismatched data.server', value: { success: true, server_id: 's1', data: { server: 's2', action: 'access', records: [] }, untrusted: true }, op: 'logs' },
+    { name: 'missing data.action', value: { success: true, server_id: 's1', data: { server: 's1', records: [] }, untrusted: true }, op: 'logs' },
+    { name: 'mismatched data.action', value: { success: true, server_id: 's1', data: { server: 's1', action: 'error', records: [] }, untrusted: true }, op: 'logs' },
+    { name: 'non-array records', value: { success: true, server_id: 's1', data: { server: 's1', action: 'access', records: null }, untrusted: true }, op: 'logs' },
+  ]
+
+  for (const tc of cases) {
+    const port = createDshLiveDataPort(() => ({
+      rpc: {
+        async call() {
+          return { ok: true, value: tc.value }
+        },
+      },
+    }))
+    const res =
+      tc.op === 'probe'
+        ? await port.probeServer('s1')
+        : await port.queryLogs({ server: 's1', action: 'access', since: '30m', limit: 20 })
+    assert.equal(res.success, false, `${tc.name} must fail`)
+    assert.equal(res.data, null, `${tc.name} must clear data`)
+    assert.equal(res.error?.code, 'INVALID_ARGUMENT', `${tc.name} must report INVALID_ARGUMENT`)
+  }
 })

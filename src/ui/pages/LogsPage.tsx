@@ -48,12 +48,27 @@ import {
 import { HttpStatusBadge, Tag } from '../components/StatusTag'
 import { HTTP_STATUS_COLORS, STATUS_TONE_CLASS } from '../theme/tokens'
 
+function derivePhaseFromSnapshot(snapshot: LogQuerySnapshot | null, cancelled?: boolean): RequestPhase {
+  if (cancelled) return 'cancelled'
+  if (!snapshot) return 'idle'
+  if (!snapshot.result.success || !snapshot.result.data) {
+    return snapshot.result.error?.code === 'ABORTED' ? 'cancelled' : 'error'
+  }
+  const data = snapshot.result.data
+  if (data.source_state === 'missing') return 'empty'
+  if (data.source_state === 'unknown') return data.records.length > 0 ? 'success' : 'empty'
+  if (data.source_state === 'empty' || data.records.length === 0) return 'empty'
+  return 'success'
+}
+
 export function LogsPage({
   port,
   servers,
   serverId,
   onChangeServer,
   logsIntent,
+  onConsumeLogsIntent,
+  activeLogSnapshot,
   timezone,
   previousPage,
   onBack,
@@ -68,6 +83,8 @@ export function LogsPage({
   serverId: string
   onChangeServer: (serverId: string) => void
   logsIntent: LogsNavIntent | null
+  onConsumeLogsIntent: (nonce: number) => void
+  activeLogSnapshot: LogQuerySnapshot | null
   timezone: WorkbenchTimezone
   previousPage: WorkbenchPageId | null
   onBack: () => void
@@ -77,14 +94,25 @@ export function LogsPage({
   onSnapshotChange: (snapshot: LogQuerySnapshot | null) => void
   onRecordObservation: (obs: ServerObservation) => void
 }) {
-  const [kind, setKind] = useState<LogKind>(logsIntent?.kind ?? 'access')
-  const [since, setSince] = useState<LogSince>(logsIntent?.since ?? '30m')
-  const [limit, setLimit] = useState<number>(50)
-  const [serverDomain, setServerDomain] = useState<string>('')
-  const [serverStatus, setServerStatus] = useState<string>('')
+  const initialSnapshot =
+    !logsIntent && activeLogSnapshot && activeLogSnapshot.params.server === serverId
+      ? activeLogSnapshot
+      : null
 
-  const [phase, setPhase] = useState<RequestPhase>('idle')
-  const [snapshot, setSnapshot] = useState<LogQuerySnapshot | null>(null)
+  const [kind, setKind] = useState<LogKind>(
+    logsIntent?.kind ?? initialSnapshot?.params.action ?? 'access',
+  )
+  const [since, setSince] = useState<LogSince>(
+    logsIntent?.since ?? initialSnapshot?.params.since ?? '30m',
+  )
+  const [limit, setLimit] = useState<number>(
+    logsIntent?.limit ?? initialSnapshot?.params.limit ?? 50,
+  )
+  const [serverDomain, setServerDomain] = useState<string>(initialSnapshot?.params.domain ?? '')
+  const [serverStatus, setServerStatus] = useState<string>(initialSnapshot?.params.status ?? '')
+
+  const [phase, setPhase] = useState<RequestPhase>(() => derivePhaseFromSnapshot(initialSnapshot))
+  const [snapshot, setSnapshot] = useState<LogQuerySnapshot | null>(initialSnapshot)
 
   // Local filters act strictly on returned records (zero extra RPC calls).
   const [localStatus, setLocalStatus] = useState<string>('')
@@ -157,6 +185,25 @@ export function LogsPage({
             observedAt: result.observedAt,
             logKind: params.action,
           })
+        } else if (data.source_state === 'unknown') {
+          setPhase(data.records.length > 0 ? 'success' : 'empty')
+          const flags = [
+            data.limit_truncated ? '条数截断' : '',
+            data.output_truncated || data.context_truncated ? '输出截断' : '',
+            data.scan_truncated ? '扫描截断' : '',
+            data.record_truncated ? '单行截断' : '',
+            !data.range_complete ? '时间覆盖不完整' : '',
+          ].filter(Boolean)
+          onRecordObservation({
+            serverId: params.server,
+            source: 'logs',
+            label: params.action === 'error' ? '错误日志' : '访问日志',
+            status: 'unknown',
+            tone: 'amber',
+            summary: `unknown · ${data.records.length} 条${flags.length > 0 ? ` · ${flags.join(' / ')}` : ''}`,
+            observedAt: result.observedAt,
+            logKind: params.action,
+          })
         } else if (data.source_state === 'empty' || data.records.length === 0) {
           setPhase('empty')
           onRecordObservation({
@@ -165,7 +212,7 @@ export function LogsPage({
             label: params.action === 'error' ? '错误日志' : '访问日志',
             status: 'empty',
             tone: 'dim',
-            summary: 'empty · 0 条匹配',
+            summary: `${data.source_state} · 0 条匹配`,
             observedAt: result.observedAt,
             logKind: params.action,
           })
@@ -174,6 +221,8 @@ export function LogsPage({
           const flags = [
             data.limit_truncated ? '条数截断' : '',
             data.output_truncated || data.context_truncated ? '输出截断' : '',
+            data.scan_truncated ? '扫描截断' : '',
+            data.record_truncated ? '单行截断' : '',
             !data.range_complete ? '时间覆盖不完整' : '',
           ].filter(Boolean)
           onRecordObservation({
@@ -219,21 +268,36 @@ export function LogsPage({
     }
   }, [])
 
-  // Handle explicit navigation intents (e.g. clicking "查看结果" from Patrol or Overview).
+  // Handle one-shot navigation intents (snapshot reuse from Patrol or explicit query from Overview/Diagnosis).
   useEffect(() => {
     if (!logsIntent || logsIntent.nonce === consumedNonceRef.current) return
     consumedNonceRef.current = logsIntent.nonce
+    onConsumeLogsIntent(logsIntent.nonce)
+    abortRef.current?.abort()
+    seqRef.current++
+    resetLocalFilters()
+
     setKind(logsIntent.kind)
     setSince(logsIntent.since)
-    setServerDomain('')
-    setServerStatus('')
+    if (logsIntent.limit !== undefined) setLimit(logsIntent.limit)
+    setServerDomain(logsIntent.snapshot?.params.domain ?? '')
+    setServerStatus(logsIntent.snapshot?.params.status ?? '')
+
+    if (logsIntent.mode === 'snapshot') {
+      const snap = logsIntent.snapshot ?? null
+      setSnapshot(snap)
+      onSnapshotChange(snap)
+      setPhase(derivePhaseFromSnapshot(snap, logsIntent.cancelled))
+      return
+    }
+
     void runQuery({
       server: logsIntent.serverId,
       action: logsIntent.kind,
       since: logsIntent.since,
-      limit,
+      limit: logsIntent.limit ?? limit,
     })
-  }, [limit, logsIntent, runQuery])
+  }, [limit, logsIntent, onConsumeLogsIntent, onSnapshotChange, resetLocalFilters, runQuery])
 
   const cancelQuery = useCallback(() => {
     abortRef.current?.abort()
@@ -355,6 +419,7 @@ export function LogsPage({
                 abortRef.current?.abort()
                 onChangeServer(val)
                 setPhase('idle')
+                setSnapshot(null)
                 resetLocalFilters()
                 onSnapshotChange(null)
               }}
@@ -517,10 +582,49 @@ export function LogsPage({
                 </div>
               }
             />
+          ) : activeData && activeData.source_state === 'unknown' && records.length === 0 ? (
+            <>
+              <EmptyState
+                icon="warn"
+                tone="amber"
+                title="日志源状态未知（unknown）"
+                description="本次返回未确认日志源状态（source_state = unknown）。0 条记录不得视作 empty（已扫描无匹配）或无故障，请核对查询范围或目标服务器状态。"
+                action={
+                  <div className="fh-wb-row">
+                    <Button onClick={onOpenScopeDrawer}>查询范围</Button>
+                    <Button onClick={() => onOpenDetail(serverId)}>查看服务器</Button>
+                    <Button onClick={() => triggerQuery()}>重新查询</Button>
+                  </div>
+                }
+              />
+              <div className="fh-wb-boundary-row">
+                <Tag icon="warn">source_state: unknown</Tag>
+                <Tag>{`range_complete: ${String(activeData.range_complete)}`}</Tag>
+                <Tag icon={activeData.limit_truncated ? 'warn' : undefined}>
+                  {`limit_truncated: ${String(activeData.limit_truncated)}`}
+                </Tag>
+                <Tag icon={activeData.context_truncated ? 'warn' : undefined}>
+                  {`context_truncated: ${String(activeData.context_truncated)}`}
+                </Tag>
+                <Button
+                  variant="link"
+                  mini
+                  icon="info"
+                  className={`fh-wb-right ${STATUS_TONE_CLASS.amber}`}
+                  onClick={onOpenScopeDrawer}
+                >
+                  查询范围
+                </Button>
+              </div>
+            </>
           ) : activeData && (activeData.source_state === 'empty' || records.length === 0) ? (
             <EmptyState
               icon="search"
-              title="扫描范围内无匹配记录（empty）"
+              title={
+                activeData.source_state === 'empty'
+                  ? '扫描范围内无匹配记录（empty）'
+                  : '已扫描活动日志，当前条件无匹配（scanned）'
+              }
               description={`已扫描活动日志文件${activeData.scanned_bytes !== undefined ? `（${formatBytes(activeData.scanned_bytes)}）` : ''}，但未命中当前筛选条件。零匹配仅代表当前扫描范围，不能证明没有发生过故障。`}
               action={
                 <div className="fh-wb-row">
@@ -539,6 +643,13 @@ export function LogsPage({
             />
           ) : activeData ? (
             <>
+              {activeData.source_state === 'unknown' ? (
+                <div style={{ padding: '12px 16px 0' }}>
+                  <InfoBanner tone="amber">
+                    当前日志源状态为 <b>unknown</b>，已返回记录不能替代完整范围校验；请结合查询范围与目标状态核对。
+                  </InfoBanner>
+                </div>
+              ) : null}
               <div className="fh-wb-summary-logs">
                 <div className="fh-wb-metric">
                   <div className="fh-wb-metric-caption">

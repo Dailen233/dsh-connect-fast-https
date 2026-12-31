@@ -11,6 +11,7 @@ import {
   type ConfigTestData,
   type LogKind,
   type LogQueryData,
+  type LogRecord,
   type LogSince,
   type OperationResult,
   type RuntimeStatusData,
@@ -30,7 +31,10 @@ import {
   getRecordHost,
   getRecordText,
   getRecordTime,
+  hasAnyLogTruncation,
+  isAssociableHost,
   isPolicyOrPermissionError,
+  parseTimestampMs,
 } from '../utils/format'
 import { Button, KeyValueList, SelectField } from '../components/Controls'
 import { Icon } from '../components/Icons'
@@ -41,6 +45,19 @@ import { HttpStatusBadge, StatusDot, Tag } from '../components/StatusTag'
 import { STATUS_TONE_CLASS } from '../theme/tokens'
 
 type CheckKey = 'service' | 'runtime' | 'config' | 'accessLogs' | 'errorLogs' | 'sites' | 'certs'
+
+type AccessLogOutcome =
+  | 'unchecked'
+  | 'scanned'
+  | 'empty'
+  | 'missing'
+  | 'unknown'
+  | 'denied'
+  | 'error'
+
+type LogCoverageState = 'unchecked' | 'complete' | 'incomplete' | 'unavailable'
+
+const NEAR_TIME_MS = 60_000
 
 const CHECK_OPTIONS: readonly { key: CheckKey; label: string; defaultOn: boolean }[] = [
   { key: 'service', label: '服务状态', defaultOn: true },
@@ -69,7 +86,7 @@ interface FactItem {
   tone: StatusTone
 }
 
-interface DenialItem {
+interface IssueItem {
   dimension: string
   code: string
   message: string
@@ -81,17 +98,99 @@ interface DiagnosisBundle {
   completedAt: string
   checkedKeys: CheckKey[]
   facts: FactItem[]
-  denials: DenialItem[]
+  denials: IssueItem[]
+  failures: IssueItem[]
   gaps: string[]
   timeline: TimelineItem[]
-  accessCount: number
-  error502Count: number
-  upstreamErrorCount: number
-  rangeComplete: boolean | null
+  accessLogOutcome: AccessLogOutcome
+  error502Count: number | null
+  upstreamErrorCount: number | null
+  logCoverage: LogCoverageState
 }
 
 function labelForCheck(key: CheckKey): string {
   return CHECK_OPTIONS.find((c) => c.key === key)?.label ?? key
+}
+
+function buildClueNote(
+  recordTime: string,
+  host: string,
+  counterpartLabel: string,
+  counterpartRecords: readonly LogRecord[],
+): string {
+  if (!isAssociableHost(host)) {
+    return '主机字段已脱敏或缺失，不能作为真实域名关联依据；缺少请求 ID，无法直接归因。'
+  }
+  const lower = host.trim().toLowerCase()
+  const matches = counterpartRecords.filter((rec) => {
+    const other = getRecordHost(rec)
+    return isAssociableHost(other) && other.trim().toLowerCase() === lower
+  })
+  if (matches.length === 0) {
+    return `当前${counterpartLabel}样本未见真实同域记录。`
+  }
+
+  const baseMs = parseTimestampMs(recordTime)
+  let minDiffMs: number | null = null
+  if (baseMs !== null) {
+    for (const match of matches) {
+      const otherMs = parseTimestampMs(getRecordTime(match))
+      if (otherMs === null) continue
+      const diff = Math.abs(baseMs - otherMs)
+      if (minDiffMs === null || diff < minDiffMs) minDiffMs = diff
+    }
+  }
+
+  if (minDiffMs !== null && minDiffMs <= NEAR_TIME_MS) {
+    const secs = Math.round(minDiffMs / 1000)
+    return `可能存在同域线索（${counterpartLabel}样本中有真实同域记录，观测时间差约 ${secs} 秒）；缺少请求 ID，仍无法直接归因。`
+  }
+  return `可能存在同域线索（${counterpartLabel}样本中有真实同域记录，未确认时间接近）；缺少请求 ID，无法直接归因。`
+}
+
+function collectLogWarnings(
+  label: string,
+  data: LogQueryData,
+  extraWarning: string | undefined,
+  addGap: (text: string) => void,
+) {
+  if (data.source_state === 'missing') {
+    addGap(`${label}活动文件缺失（missing），无法据此判断是否存在异常记录。`)
+  } else if (data.source_state === 'unknown') {
+    addGap(`${label}源状态未知（unknown），不得将返回结果视作完整扫描或无故障。`)
+  } else if (data.source_state === 'empty') {
+    addGap(`${label}扫描范围内无匹配（empty），不代表完整时间窗口无异常。`)
+  }
+  if (!data.range_complete) {
+    addGap(`${label} time range 不完整，轮转文件未纳入。`)
+  }
+  const truncFlags = [
+    data.limit_truncated ? '条数上限 limit_truncated' : '',
+    data.output_truncated ? '输出预算 output_truncated' : '',
+    data.context_truncated ? '上下文预算 context_truncated' : '',
+    data.scan_truncated ? '扫描上限 scan_truncated' : '',
+    data.record_truncated ? '单行截断 record_truncated' : '',
+    data.truncated &&
+    !data.limit_truncated &&
+    !data.output_truncated &&
+    !data.context_truncated &&
+    !data.scan_truncated &&
+    !data.record_truncated
+      ? '结果截断 truncated'
+      : '',
+  ].filter(Boolean)
+  if (truncFlags.length > 0) {
+    addGap(`${label}发生截断（${truncFlags.join('、')}），汇总数量仅为已返回样本下界。`)
+  }
+  for (const w of data.warnings ?? []) {
+    if (typeof w === 'string' && w.trim().length > 0) addGap(`${label}告警：${w.trim()}`)
+  }
+  if (typeof extraWarning === 'string' && extraWarning.trim().length > 0) {
+    for (const part of extraWarning.split(';')) {
+      const text = part.trim()
+      if (text) addGap(`${label}告警：${text}`)
+    }
+  }
 }
 
 export function DiagnosisPage({
@@ -152,12 +251,31 @@ export function DiagnosisPage({
     const keys = [...selectedChecks]
 
     const facts: FactItem[] = []
-    const denials: DenialItem[] = []
+    const denials: IssueItem[] = []
+    const failures: IssueItem[] = []
     const gaps: string[] = []
+    const seenGaps = new Set<string>()
+    const addGap = (text: string) => {
+      if (!seenGaps.has(text)) {
+        seenGaps.add(text)
+        gaps.push(text)
+      }
+    }
+
     let accessData: LogQueryData | null = null
     let errorData: LogQueryData | null = null
+    let accessOutcome: AccessLogOutcome = keys.includes('accessLogs') ? 'error' : 'unchecked'
     let serviceRunning: string | null = null
     let runtimeRunning = false
+    let hasUnknownLogSource = false
+
+    const recordIssue = (dimension: string, code: string, message: string) => {
+      if (isPolicyOrPermissionError(code)) {
+        denials.push({ dimension, code, message })
+      } else {
+        failures.push({ dimension, code, message })
+      }
+    }
 
     const safeCall = async <T,>(
       key: CheckKey,
@@ -167,11 +285,10 @@ export function DiagnosisPage({
         return await fn()
       } catch (error) {
         if (isAbortError(error, controller.signal)) return null
-        denials.push({
-          dimension: labelForCheck(key),
-          code: 'CONNECTION_FAILED',
-          message: error instanceof Error ? error.message : '请求异常',
-        })
+        const dimension = labelForCheck(key)
+        const message = error instanceof Error ? error.message : '请求异常'
+        failures.push({ dimension, code: 'CONNECTION_FAILED', message })
+        addGap(`${dimension}查询失败（CONNECTION_FAILED）：${message}`)
         return null
       }
     }
@@ -186,14 +303,18 @@ export function DiagnosisPage({
           if (!res) return
           if (!res.success || !res.data) {
             const code = res.error?.code || 'ERROR'
-            if (isPolicyOrPermissionError(code)) {
-              denials.push({ dimension: '服务状态', code, message: res.error?.message || '' })
-            } else {
-              gaps.push(`服务状态查询失败（${code}）：无法确认服务进程状态。`)
+            recordIssue('服务状态', code, res.error?.message || '')
+            if (!isPolicyOrPermissionError(code)) {
+              addGap(`服务状态查询失败（${code}）：无法确认服务进程状态。`)
             }
             return
           }
-          const st = typeof res.data.status === 'string' ? res.data.status : res.data.running ? 'running' : 'unknown'
+          const st =
+            typeof res.data.status === 'string'
+              ? res.data.status
+              : res.data.running
+                ? 'running'
+                : 'unknown'
           serviceRunning = st
           facts.push({
             label: '服务状态',
@@ -201,7 +322,7 @@ export function DiagnosisPage({
             tone: st === 'running' ? 'green' : st === 'stopped' ? 'amber' : 'dim',
           })
           if (st === 'unknown') {
-            gaps.push('service status 返回 unknown（在官方 V1.7.1 跨 UID 场景下可能受 EPERM 误判影响）。')
+            addGap('service status 返回 unknown（在官方 V1.7.1 跨 UID 场景下可能受 EPERM 误判影响）。')
           }
         }),
       )
@@ -215,10 +336,9 @@ export function DiagnosisPage({
           if (!res) return
           if (!res.success || !res.data) {
             const code = res.error?.code || 'ERROR'
-            if (isPolicyOrPermissionError(code)) {
-              denials.push({ dimension: '运行时快照', code, message: res.error?.message || '' })
-            } else {
-              gaps.push(`运行时快照不可达（${code}）：可能处于停机态或接口不可访问。`)
+            recordIssue('运行时快照', code, res.error?.message || '')
+            if (!isPolicyOrPermissionError(code)) {
+              addGap(`运行时快照不可达（${code}）：可能处于停机态或接口不可访问。`)
             }
             return
           }
@@ -249,17 +369,23 @@ export function DiagnosisPage({
           if (!res) return
           if (!res.success || !res.data) {
             const code = res.error?.code || 'ERROR'
-            if (isPolicyOrPermissionError(code)) {
-              denials.push({ dimension: '配置校验', code, message: res.error?.message || '' })
+            const msg = res.error?.message || ''
+            if (code === 'CONFIG_INVALID') {
+              facts.push({
+                label: '配置校验',
+                value: '校验未通过 (CONFIG_INVALID)',
+                tone: 'amber',
+              })
             } else {
-              facts.push({ label: '配置校验', value: `未通过 (${code})`, tone: 'amber' })
+              recordIssue('配置校验', code, msg)
+              addGap(`配置校验无法执行（${code}）：不代表配置文件本身未通过校验。`)
             }
             return
           }
           const valid = res.data.valid === true
           facts.push({
             label: '配置校验',
-            value: valid ? '通过 (valid=true)' : '未通过 (valid=false)',
+            value: valid ? '通过 (valid=true)' : '校验未通过 (valid=false)',
             tone: valid ? 'green' : 'amber',
           })
         }),
@@ -273,10 +399,9 @@ export function DiagnosisPage({
             if (!res) return
             if (!res.success || !res.data) {
               const code = res.error?.code || 'ERROR'
-              if (isPolicyOrPermissionError(code)) {
-                denials.push({ dimension: '站点列表', code, message: res.error?.message || '' })
-              } else {
-                gaps.push(`站点列表查询失败（${code}）。`)
+              recordIssue('站点列表', code, res.error?.message || '')
+              if (!isPolicyOrPermissionError(code)) {
+                addGap(`站点列表查询失败（${code}）：不能假定站点数量为 0。`)
               }
               return
             }
@@ -298,10 +423,9 @@ export function DiagnosisPage({
             if (!res) return
             if (!res.success || !res.data) {
               const code = res.error?.code || 'ERROR'
-              if (isPolicyOrPermissionError(code)) {
-                denials.push({ dimension: '证书列表', code, message: res.error?.message || '' })
-              } else {
-                gaps.push(`证书列表查询失败（${code}）：不能假定证书数量为 0。`)
+              recordIssue('证书列表', code, res.error?.message || '')
+              if (!isPolicyOrPermissionError(code)) {
+                addGap(`证书列表查询失败（${code}）：不能假定证书数量为 0。`)
               }
               return
             }
@@ -328,31 +452,35 @@ export function DiagnosisPage({
             controller.signal,
           ),
         ).then((res) => {
-          if (!res) return
+          if (!res) {
+            accessOutcome = 'error'
+            return
+          }
           if (!res.success || !res.data) {
             const code = res.error?.code || 'ERROR'
-            if (isPolicyOrPermissionError(code)) {
-              denials.push({ dimension: '访问日志 (5xx)', code, message: res.error?.message || '' })
-            } else {
-              gaps.push(`访问日志查询失败（${code}）。`)
-            }
+            recordIssue('访问日志 (5xx)', code, res.error?.message || '')
+            accessOutcome = isPolicyOrPermissionError(code) ? 'denied' : 'error'
+            addGap(
+              isPolicyOrPermissionError(code)
+                ? `访问日志 (5xx) 被拒绝（${code}）：无法确认 502/5xx 数量。`
+                : `访问日志 (5xx) 查询失败（${code}）：无法确认 502/5xx 数量。`,
+            )
             return
           }
           accessData = res.data
+          accessOutcome = res.data.source_state
+          if (res.data.source_state === 'unknown') hasUnknownLogSource = true
           facts.push({
             label: '访问日志 (5xx)',
             value: `${res.data.records.length} 条 · source_state=${res.data.source_state}`,
-            tone: res.data.records.length > 0 ? 'amber' : 'dim',
+            tone:
+              res.data.source_state === 'missing' || res.data.source_state === 'unknown'
+                ? 'amber'
+                : res.data.records.length > 0
+                  ? 'amber'
+                  : 'dim',
           })
-          if (res.data.source_state === 'missing') {
-            gaps.push('访问日志活动文件缺失（missing），无法据此判断是否存在 5xx。')
-          } else if (res.data.source_state === 'empty') {
-            gaps.push('访问日志扫描范围内无 5xx 匹配，不代表完整时间窗口无异常。')
-          }
-          if (!res.data.range_complete) gaps.push('访问日志 time range 不完整，轮转文件未纳入。')
-          if (res.data.limit_truncated || res.data.output_truncated || res.data.context_truncated) {
-            gaps.push('访问日志发生截断，汇总数量仅为已返回样本下界。')
-          }
+          collectLogWarnings('访问日志', res.data, res.warning, addGap)
         }),
       )
     }
@@ -368,26 +496,27 @@ export function DiagnosisPage({
           if (!res) return
           if (!res.success || !res.data) {
             const code = res.error?.code || 'ERROR'
-            if (isPolicyOrPermissionError(code)) {
-              denials.push({ dimension: '错误日志', code, message: res.error?.message || '' })
-            } else {
-              gaps.push(`错误日志查询失败（${code}）。`)
-            }
+            recordIssue('错误日志', code, res.error?.message || '')
+            addGap(
+              isPolicyOrPermissionError(code)
+                ? `错误日志被拒绝（${code}）：无法确认上游错误记录。`
+                : `错误日志查询失败（${code}）：无法确认上游错误记录。`,
+            )
             return
           }
           errorData = res.data
+          if (res.data.source_state === 'unknown') hasUnknownLogSource = true
           facts.push({
             label: '错误日志',
             value: `${res.data.records.length} 条 · source_state=${res.data.source_state}`,
-            tone: res.data.records.length > 0 ? 'amber' : 'dim',
+            tone:
+              res.data.source_state === 'missing' || res.data.source_state === 'unknown'
+                ? 'amber'
+                : res.data.records.length > 0
+                  ? 'amber'
+                  : 'dim',
           })
-          if (res.data.source_state === 'missing') {
-            gaps.push('错误日志活动文件缺失（missing），无法据此确认无上游错误。')
-          }
-          if (!res.data.range_complete) gaps.push('错误日志 time range 不完整，轮转文件未纳入。')
-          if (res.data.limit_truncated || res.data.output_truncated || res.data.context_truncated) {
-            gaps.push('错误日志发生截断，汇总数量仅为已返回样本下界。')
-          }
+          collectLogWarnings('错误日志', res.data, res.warning, addGap)
         }),
       )
     }
@@ -397,16 +526,50 @@ export function DiagnosisPage({
     if (controller.signal.aborted) {
       setRunning(false)
       setCancelled(true)
+      onRecordObservation({
+        serverId,
+        source: 'diagnosis',
+        label: '故障诊断',
+        status: 'cancelled',
+        tone: 'dim',
+        summary: '诊断已取消',
+        observedAt: new Date().toISOString(),
+      })
       return
     }
 
     // Cross-dimension evidence checks.
     if (runtimeRunning && serviceRunning === 'unknown') {
-      gaps.push('运行时快照显示运行中，但服务状态返回 unknown；请勿仅据此执行重启。')
+      addGap('运行时快照显示运行中，但服务状态返回 unknown；请勿仅据此执行重启。')
     }
     const unchecked = CHECK_OPTIONS.filter((c) => !keys.includes(c.key)).map((c) => c.label)
     if (unchecked.length > 0) {
-      gaps.push(`以下维度本次未勾选查询：${unchecked.join('、')}。`)
+      addGap(`以下维度本次未勾选查询：${unchecked.join('、')}。`)
+    }
+
+    // Strict log coverage calculation based on EVERY checked log dimension.
+    const checkedLogDimensions: Array<LogQueryData | null> = []
+    if (keys.includes('accessLogs')) checkedLogDimensions.push(accessData)
+    if (keys.includes('errorLogs')) checkedLogDimensions.push(errorData)
+
+    let logCoverage: LogCoverageState = 'unchecked'
+    if (checkedLogDimensions.length > 0) {
+      const okDims = checkedLogDimensions.filter((d): d is LogQueryData => d !== null)
+      if (okDims.length === 0) {
+        logCoverage = 'unavailable'
+      } else if (
+        okDims.length === checkedLogDimensions.length &&
+        okDims.every(
+          (d) =>
+            (d.source_state === 'scanned' || d.source_state === 'empty') &&
+            d.range_complete === true &&
+            !hasAnyLogTruncation(d),
+        )
+      ) {
+        logCoverage = 'complete'
+      } else {
+        logCoverage = 'incomplete'
+      }
     }
 
     const timeline: TimelineItem[] = []
@@ -416,43 +579,42 @@ export function DiagnosisPage({
     for (let i = 0; i < accessRecords.length; i++) {
       const r = accessRecords[i]!
       const host = getRecordHost(r)
-      const hasSameHostErr =
-        host !== '—' && errorRecords.some((e) => getRecordHost(e).toLowerCase() === host.toLowerCase())
+      const time = getRecordTime(r)
       timeline.push({
         id: `access-${i}`,
-        time: getRecordTime(r),
+        time,
         kind: 'access',
         title: `${typeof r.method === 'string' ? r.method : 'HTTP'} ${getRecordText(r, 'access')}`,
         host,
         badge: String(r.status ?? '5xx'),
         tone: r.status === 502 ? 'red' : 'amber',
-        clueNote: hasSameHostErr
-          ? '同域错误日志样本中存在记录；缺少请求 ID，时间接近仅作为相关性线索，无法直接归因。'
-          : '当前错误日志样本未见同域记录，或主机已脱敏无法关联。',
+        clueNote: buildClueNote(time, host, '错误日志', errorRecords),
       })
     }
 
     for (let i = 0; i < errorRecords.length; i++) {
       const r = errorRecords[i]!
       const host = getRecordHost(r)
-      const hasSameHostAccess =
-        host !== '—' &&
-        accessRecords.some((a) => getRecordHost(a).toLowerCase() === host.toLowerCase())
+      const time = getRecordTime(r)
       timeline.push({
         id: `error-${i}`,
-        time: getRecordTime(r),
+        time,
         kind: 'error',
         title: getRecordText(r, 'error'),
         host,
         badge: '错误日志',
         tone: 'amber',
-        clueNote: hasSameHostAccess
-          ? '同域 5xx 访问样本中存在记录；缺少请求 ID，不能确认属于同一次请求。'
-          : '当前 5xx 访问样本中未见同域记录。',
+        clueNote: buildClueNote(time, host, '5xx 访问日志', accessRecords),
       })
     }
 
     timeline.sort((a, b) => a.time.localeCompare(b.time))
+
+    const finalAccessOutcome = accessOutcome as AccessLogOutcome
+    const canCount502 = finalAccessOutcome === 'scanned' || finalAccessOutcome === 'empty'
+    const error502Count = canCount502
+      ? accessRecords.filter((r) => r.status === 502).length
+      : null
 
     const completedAt = new Date().toISOString()
     const nextBundle: DiagnosisBundle = {
@@ -462,37 +624,105 @@ export function DiagnosisPage({
       checkedKeys: keys,
       facts,
       denials,
+      failures,
       gaps,
       timeline,
-      accessCount: accessRecords.length,
-      error502Count: accessRecords.filter((r) => r.status === 502).length,
-      upstreamErrorCount: errorRecords.length,
-      rangeComplete:
-        accessData || errorData
-          ? (accessData ? (accessData as LogQueryData).range_complete : true) &&
-            (errorData ? (errorData as LogQueryData).range_complete : true)
-          : null,
+      accessLogOutcome: finalAccessOutcome,
+      error502Count,
+      upstreamErrorCount: errorData ? errorRecords.length : null,
+      logCoverage,
     }
     setBundle(nextBundle)
     setSelectedEventId(timeline[0]?.id ?? null)
     setRunning(false)
 
+    const issueTotal = denials.length + failures.length
+    const firstIssueCode = denials[0]?.code ?? failures[0]?.code
+    const obsStatus: ServerObservation['status'] =
+      facts.length === 0 && issueTotal > 0
+        ? 'error'
+        : issueTotal > 0 || hasUnknownLogSource
+          ? 'partial'
+          : 'ok'
+    const obsTone: StatusTone =
+      obsStatus === 'error'
+        ? 'red'
+        : obsStatus === 'partial' || gaps.length > 0
+          ? 'amber'
+          : 'green'
+
     onRecordObservation({
       serverId,
       source: 'diagnosis',
       label: '故障诊断',
-      status: denials.length > 0 && facts.length === 0 ? 'error' : 'ok',
-      tone: denials.length > 0 ? 'amber' : 'green',
-      summary: `事实 ${facts.length} · 拒绝 ${denials.length} · 缺口 ${gaps.length}`,
+      status: obsStatus,
+      tone: obsTone,
+      summary: `事实 ${facts.length} · 拒绝 ${denials.length} · 失败 ${failures.length} · 缺口 ${gaps.length}`,
+      ...(obsStatus === 'error' && firstIssueCode ? { errorCode: firstIssueCode } : {}),
       observedAt: completedAt,
     })
   }, [onRecordObservation, port, selectedChecks, serverId, since])
+
+  const cancelDiagnosis = useCallback(() => {
+    abortRef.current?.abort()
+    seqRef.current++
+    setRunning(false)
+    setCancelled(true)
+    onRecordObservation({
+      serverId,
+      source: 'diagnosis',
+      label: '故障诊断',
+      status: 'cancelled',
+      tone: 'dim',
+      summary: '诊断已取消',
+      observedAt: new Date().toISOString(),
+    })
+  }, [onRecordObservation, serverId])
 
   const activeBundle = bundle && bundle.serverId === serverId ? bundle : null
   const selectedEvent =
     activeBundle?.timeline.find((item) => item.id === selectedEventId) ??
     activeBundle?.timeline[0] ??
     null
+
+  const error502Metric = (() => {
+    if (!activeBundle) return { value: '—', unit: undefined, tone: 'dim' as StatusTone }
+    switch (activeBundle.accessLogOutcome) {
+      case 'unchecked':
+        return { value: '未查询', unit: undefined, tone: 'dim' as StatusTone }
+      case 'denied':
+        return { value: '权限/策略拒绝', unit: undefined, tone: 'amber' as StatusTone }
+      case 'error':
+        return { value: '查询失败', unit: undefined, tone: 'red' as StatusTone }
+      case 'missing':
+        return { value: '日志缺失', unit: undefined, tone: 'amber' as StatusTone }
+      case 'unknown':
+        return { value: '状态未知', unit: undefined, tone: 'amber' as StatusTone }
+      case 'scanned':
+      case 'empty': {
+        const count = activeBundle.error502Count ?? 0
+        return {
+          value: count,
+          unit: '条',
+          tone: (count > 0 ? 'red' : 'dim') as StatusTone,
+        }
+      }
+    }
+  })()
+
+  const coverageMetric = (() => {
+    if (!activeBundle) return { value: '—', tone: 'dim' as StatusTone }
+    switch (activeBundle.logCoverage) {
+      case 'unchecked':
+        return { value: '未查询', tone: 'dim' as StatusTone }
+      case 'unavailable':
+        return { value: '无法确认', tone: 'red' as StatusTone }
+      case 'incomplete':
+        return { value: '不完整', tone: 'amber' as StatusTone }
+      case 'complete':
+        return { value: '完整', tone: 'green' as StatusTone }
+    }
+  })()
 
   return (
     <>
@@ -515,14 +745,7 @@ export function DiagnosisPage({
         actions={
           <>
             {running ? (
-              <Button
-                icon="stop"
-                onClick={() => {
-                  abortRef.current?.abort()
-                  setRunning(false)
-                  setCancelled(true)
-                }}
-              >
+              <Button icon="stop" onClick={cancelDiagnosis}>
                 取消诊断
               </Button>
             ) : (
@@ -599,11 +822,7 @@ export function DiagnosisPage({
           <section className="fh-wb-panel">
             <LoadingState
               label={`正在并发采集 ${serverId} 的 ${selectedChecks.size} 项只读诊断证据...`}
-              onCancel={() => {
-                abortRef.current?.abort()
-                setRunning(false)
-                setCancelled(true)
-              }}
+              onCancel={cancelDiagnosis}
             />
           </section>
         ) : cancelled ? (
@@ -620,7 +839,7 @@ export function DiagnosisPage({
             <EmptyState
               icon="pulse"
               title="确定性结构化证据诊断"
-              description="勾选需要采集的只读维度并点击“开始诊断”。结果将严格区分已确认事实、权限/策略拒绝、相关性线索与证据缺口，不依赖模型且不伪造根因结论。"
+              description="勾选需要采集的只读维度并点击“开始诊断”。结果将严格区分已确认事实、权限/策略拒绝、通信/执行失败、相关性线索与证据缺口，不依赖模型且不伪造根因结论。"
               action={
                 <Button
                   variant="primary"
@@ -637,13 +856,19 @@ export function DiagnosisPage({
           <>
             <MetricStrip
               items={[
-                { icon: 'ok', label: '已确认事实', value: activeBundle.facts.length, unit: '项', tone: 'green' },
+                {
+                  icon: 'ok',
+                  label: '已确认事实',
+                  value: activeBundle.facts.length,
+                  unit: '项',
+                  tone: activeBundle.facts.length > 0 ? 'green' : 'dim',
+                },
                 {
                   icon: 'warn',
                   label: '502 请求 (样本)',
-                  value: activeBundle.error502Count,
-                  unit: '条',
-                  tone: activeBundle.error502Count > 0 ? 'red' : 'dim',
+                  value: error502Metric.value,
+                  unit: error502Metric.unit,
+                  tone: error502Metric.tone,
                 },
                 {
                   icon: 'block',
@@ -655,18 +880,8 @@ export function DiagnosisPage({
                 {
                   icon: 'clock',
                   label: '日志时间覆盖',
-                  value:
-                    activeBundle.rangeComplete === null
-                      ? '未查询'
-                      : activeBundle.rangeComplete
-                        ? '完整'
-                        : '不完整',
-                  tone:
-                    activeBundle.rangeComplete === true
-                      ? 'green'
-                      : activeBundle.rangeComplete === false
-                        ? 'amber'
-                        : 'dim',
+                  value: coverageMetric.value,
+                  tone: coverageMetric.tone,
                 },
               ]}
             />
@@ -783,6 +998,26 @@ export function DiagnosisPage({
                           value: (
                             <span className="fh-wb-code fh-wb-tone-red">
                               {describeError(d.code).title} · {d.code}
+                            </span>
+                          ),
+                        }))}
+                      />
+                    </div>
+                  </section>
+                ) : null}
+
+                {activeBundle.failures.length > 0 ? (
+                  <section className="fh-wb-panel">
+                    <div className="fh-wb-bar">
+                      <h2>查询失败（通信 / 执行异常）</h2>
+                    </div>
+                    <div className="fh-wb-box">
+                      <KeyValueList
+                        items={activeBundle.failures.map((f) => ({
+                          key: f.dimension,
+                          value: (
+                            <span className="fh-wb-code fh-wb-tone-amber">
+                              {describeError(f.code).title} · {f.code}
                             </span>
                           ),
                         }))}

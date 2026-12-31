@@ -3,12 +3,16 @@
  * calling `port.queryLogs(...)` with per-target state & AbortController cancel.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
 import {
   isAbortError,
   type LogKind,
   type LogQueryData,
+  type LogQueryParams,
   type LogSince,
+  type PatrolItemPhase,
+  type PatrolItemState,
+  type PatrolRun,
   type ServerObservation,
   type ServerSummary,
   type StatusTone,
@@ -22,30 +26,7 @@ import { PageHeader } from '../components/PageHeader'
 import { EmptyState, InfoBanner } from '../components/StateFeedback'
 import { StatusDot, Tag } from '../components/StatusTag'
 
-type ItemPhase = 'queued' | 'running' | 'success' | 'empty' | 'missing' | 'error' | 'cancelled'
-
-interface PatrolItemState {
-  serverId: string
-  phase: ItemPhase
-  summary: string
-  errorCode?: string
-  errorMessage?: string
-  returnedCount?: number
-  truncated?: boolean
-  updatedAt?: string
-}
-
-interface PatrolRun {
-  kind: LogKind
-  since: LogSince
-  limit: number
-  concurrency: number
-  running: boolean
-  cancelled: boolean
-  items: PatrolItemState[]
-}
-
-function phaseBadge(phase: ItemPhase, errorCode?: string): { label: string; tone: StatusTone } {
+function phaseBadge(phase: PatrolItemPhase, errorCode?: string): { label: string; tone: StatusTone } {
   switch (phase) {
     case 'queued':
       return { label: '待执行', tone: 'dim' }
@@ -57,6 +38,8 @@ function phaseBadge(phase: ItemPhase, errorCode?: string): { label: string; tone
       return { label: '已扫描无匹配', tone: 'dim' }
     case 'missing':
       return { label: '日志源缺失', tone: 'amber' }
+    case 'unknown':
+      return { label: '状态未知', tone: 'amber' }
     case 'cancelled':
       return { label: '已取消', tone: 'dim' }
     case 'error':
@@ -68,57 +51,71 @@ export function PatrolPage({
   port,
   servers,
   timezone,
+  selection,
+  onSelectionChange,
+  kind,
+  onKindChange,
+  since,
+  onSinceChange,
+  limit,
+  onLimitChange,
+  concurrency,
+  onConcurrencyChange,
+  run,
+  onRunChange,
+  abortRef,
+  runIdRef,
   onRecordObservation,
-  onOpenLogs,
+  onOpenPatrolResult,
 }: {
   port: WorkbenchDataPort
   servers: readonly ServerSummary[]
   timezone: WorkbenchTimezone
+  selection: ReadonlySet<string>
+  onSelectionChange: (next: ReadonlySet<string>) => void
+  kind: LogKind
+  onKindChange: (next: LogKind) => void
+  since: LogSince
+  onSinceChange: (next: LogSince) => void
+  limit: number
+  onLimitChange: (next: number) => void
+  concurrency: number
+  onConcurrencyChange: (next: number) => void
+  run: PatrolRun | null
+  onRunChange: Dispatch<SetStateAction<PatrolRun | null>>
+  abortRef: MutableRefObject<AbortController | null>
+  runIdRef: MutableRefObject<number>
   onRecordObservation: (obs: ServerObservation) => void
-  onOpenLogs: (serverId: string, kind: LogKind, since: LogSince) => void
+  onOpenPatrolResult: (item: PatrolItemState) => void
 }) {
-  const [selection, setSelection] = useState<ReadonlySet<string>>(() => new Set())
-  const [kind, setKind] = useState<LogKind>('access')
-  const [since, setSince] = useState<LogSince>('30m')
-  const [limit, setLimit] = useState<number>(50)
-  const [concurrency, setConcurrency] = useState<number>(2)
-  const [run, setRun] = useState<PatrolRun | null>(null)
   const [resultFilter, setResultFilter] = useState<'all' | 'issue'>('all')
-
-  const abortRef = useRef<AbortController | null>(null)
-  const runIdRef = useRef(0)
-
-  useEffect(() => {
-    return () => {
-      abortRef.current?.abort()
-    }
-  }, [])
 
   const allSelected = servers.length > 0 && servers.every((s) => selection.has(s.id))
 
   const toggleAll = (checked: boolean) => {
-    setSelection(checked ? new Set(servers.map((s) => s.id)) : new Set())
+    onSelectionChange(checked ? new Set(servers.map((s) => s.id)) : new Set())
   }
 
   const toggleOne = (id: string, checked: boolean) => {
-    setSelection((prev) => {
-      const next = new Set(prev)
-      if (checked) next.add(id)
-      else next.delete(id)
-      return next
-    })
+    const next = new Set(selection)
+    if (checked) next.add(id)
+    else next.delete(id)
+    onSelectionChange(next)
   }
 
-  const updateItem = useCallback((runId: number, serverId: string, patch: Partial<PatrolItemState>) => {
-    if (runId !== runIdRef.current) return
-    setRun((prev) => {
-      if (!prev) return prev
-      return {
-        ...prev,
-        items: prev.items.map((item) => (item.serverId === serverId ? { ...item, ...patch } : item)),
-      }
-    })
-  }, [])
+  const updateItem = useCallback(
+    (runId: number, serverId: string, patch: Partial<PatrolItemState>) => {
+      if (runId !== runIdRef.current) return
+      onRunChange((prev) => {
+        if (!prev) return prev
+        return {
+          ...prev,
+          items: prev.items.map((item) => (item.serverId === serverId ? { ...item, ...patch } : item)),
+        }
+      })
+    },
+    [onRunChange, runIdRef],
+  )
 
   const startPatrol = useCallback(async () => {
     const selectedIds = servers.filter((s) => selection.has(s.id)).map((s) => s.id)
@@ -131,7 +128,7 @@ export function PatrolPage({
     const workerCount = Math.max(1, Math.min(3, concurrency, selectedIds.length))
 
     setResultFilter('all')
-    setRun({
+    onRunChange({
       kind,
       since,
       limit,
@@ -142,24 +139,24 @@ export function PatrolPage({
         serverId,
         phase: 'queued',
         summary: '等待调度',
+        params: { server: serverId, action: kind, since, limit },
+        result: null,
       })),
     })
 
     let nextIndex = 0
     const executeOne = async (targetId: string) => {
+      const params: LogQueryParams = { server: targetId, action: kind, since, limit }
       if (controller.signal.aborted || myRunId !== runIdRef.current) {
-        updateItem(myRunId, targetId, { phase: 'cancelled', summary: '启动前已取消' })
+        updateItem(myRunId, targetId, { phase: 'cancelled', summary: '启动前已取消', params, result: null })
         return
       }
-      updateItem(myRunId, targetId, { phase: 'running', summary: '正在调用只读日志查询...' })
+      updateItem(myRunId, targetId, { phase: 'running', summary: '正在调用只读日志查询...', params })
       try {
-        const res = await port.queryLogs(
-          { server: targetId, action: kind, since, limit },
-          controller.signal,
-        )
+        const res = await port.queryLogs(params, controller.signal)
         if (myRunId !== runIdRef.current) return
         if (controller.signal.aborted) {
-          updateItem(myRunId, targetId, { phase: 'cancelled', summary: '已取消' })
+          updateItem(myRunId, targetId, { phase: 'cancelled', summary: '已取消', params, result: null })
           return
         }
         if (!res.success || !res.data) {
@@ -168,6 +165,8 @@ export function PatrolPage({
           const desc = describeError(code)
           updateItem(myRunId, targetId, {
             phase: code === 'ABORTED' ? 'cancelled' : 'error',
+            params,
+            result: res,
             errorCode: code,
             errorMessage: msg,
             summary: code,
@@ -193,6 +192,8 @@ export function PatrolPage({
         if (data.source_state === 'missing') {
           updateItem(myRunId, targetId, {
             phase: 'missing',
+            params,
+            result: res,
             returnedCount: 0,
             truncated: false,
             summary: 'missing · 未找到活动日志',
@@ -208,12 +209,46 @@ export function PatrolPage({
             observedAt: res.observedAt,
             logKind: kind,
           })
+        } else if (data.source_state === 'unknown') {
+          const flags = [
+            data.limit_truncated ? '条数截断' : '',
+            data.output_truncated || data.context_truncated ? '输出截断' : '',
+            data.scan_truncated ? '扫描截断' : '',
+            data.record_truncated ? '单行截断' : '',
+            !data.range_complete ? '时间覆盖不完整' : '',
+          ].filter(Boolean)
+          const summary = `unknown · ${data.records.length} 条${flags.length > 0 ? ` · ${flags.join(' / ')}` : ''}`
+          updateItem(myRunId, targetId, {
+            phase: 'unknown',
+            params,
+            result: res,
+            returnedCount: data.records.length,
+            truncated: data.truncated,
+            summary,
+            updatedAt: res.observedAt,
+          })
+          onRecordObservation({
+            serverId: targetId,
+            source: 'patrol',
+            label: kind === 'error' ? '巡检·错误日志' : '巡检·访问日志',
+            status: 'unknown',
+            tone: 'amber',
+            summary,
+            observedAt: res.observedAt,
+            logKind: kind,
+          })
         } else if (data.source_state === 'empty' || data.records.length === 0) {
+          const summary =
+            data.source_state === 'empty'
+              ? 'empty · 扫描范围内无匹配'
+              : 'scanned · 当前条件无匹配'
           updateItem(myRunId, targetId, {
             phase: 'empty',
+            params,
+            result: res,
             returnedCount: 0,
             truncated: data.truncated,
-            summary: 'empty · 扫描范围内无匹配',
+            summary,
             updatedAt: res.observedAt,
           })
           onRecordObservation({
@@ -222,7 +257,7 @@ export function PatrolPage({
             label: kind === 'error' ? '巡检·错误日志' : '巡检·访问日志',
             status: 'empty',
             tone: 'dim',
-            summary: 'empty · 0 条匹配',
+            summary: `${data.source_state} · 0 条匹配`,
             observedAt: res.observedAt,
             logKind: kind,
           })
@@ -231,11 +266,14 @@ export function PatrolPage({
             data.limit_truncated ? '条数截断' : '',
             data.output_truncated || data.context_truncated ? '输出截断' : '',
             data.scan_truncated ? '扫描截断' : '',
+            data.record_truncated ? '单行截断' : '',
             !data.range_complete ? '时间覆盖不完整' : '',
           ].filter(Boolean)
           const summary = `${data.records.length} 条${flags.length > 0 ? ` · ${flags.join(' / ')}` : ''}`
           updateItem(myRunId, targetId, {
             phase: 'success',
+            params,
+            result: res,
             returnedCount: data.records.length,
             truncated: data.truncated,
             summary,
@@ -255,15 +293,25 @@ export function PatrolPage({
       } catch (error) {
         if (myRunId !== runIdRef.current) return
         if (isAbortError(error, controller.signal)) {
-          updateItem(myRunId, targetId, { phase: 'cancelled', summary: '请求已取消' })
+          updateItem(myRunId, targetId, { phase: 'cancelled', summary: '请求已取消', params, result: null })
           return
         }
         const msg = error instanceof Error ? error.message : '巡检执行异常'
         updateItem(myRunId, targetId, {
           phase: 'error',
+          params,
+          result: {
+            success: false,
+            serverId: targetId,
+            data: null,
+            error: { code: 'CONNECTION_FAILED', message: msg },
+            untrusted: true,
+            observedAt: new Date().toISOString(),
+          },
           errorCode: 'CONNECTION_FAILED',
           errorMessage: msg,
           summary: 'CONNECTION_FAILED',
+          updatedAt: new Date().toISOString(),
         })
       }
     }
@@ -279,7 +327,7 @@ export function PatrolPage({
 
     await Promise.allSettled(workers)
     if (myRunId !== runIdRef.current) return
-    setRun((prev) =>
+    onRunChange((prev) =>
       prev
         ? {
             ...prev,
@@ -292,12 +340,25 @@ export function PatrolPage({
           }
         : prev,
     )
-  }, [concurrency, kind, limit, onRecordObservation, port, selection, servers, since, updateItem])
+  }, [
+    abortRef,
+    concurrency,
+    kind,
+    limit,
+    onRecordObservation,
+    onRunChange,
+    port,
+    runIdRef,
+    selection,
+    servers,
+    since,
+    updateItem,
+  ])
 
   const cancelPatrol = useCallback(() => {
     if (!run?.running) return
     abortRef.current?.abort()
-    setRun((prev) =>
+    onRunChange((prev) =>
       prev
         ? {
             ...prev,
@@ -313,21 +374,27 @@ export function PatrolPage({
           }
         : prev,
     )
-  }, [run?.running])
+  }, [abortRef, onRunChange, run?.running])
 
   const resetRun = useCallback(() => {
     abortRef.current?.abort()
-    setRun(null)
-  }, [])
+    onRunChange(null)
+  }, [abortRef, onRunChange])
 
   if (run) {
     const settled = run.items.filter((i) => i.phase !== 'queued' && i.phase !== 'running').length
-    const okCount = run.items.filter((i) => i.phase === 'success' || i.phase === 'empty').length
-    const issueCount = run.items.filter((i) => i.phase === 'error' || i.phase === 'missing').length
+    const queryOkCount = run.items.filter((i) => i.phase === 'success' || i.phase === 'empty').length
+    const issueCount = run.items.filter(
+      (i) => i.phase === 'error' || i.phase === 'missing' || i.phase === 'unknown',
+    ).length
     const cancelCount = run.items.filter((i) => i.phase === 'cancelled').length
     const statusTitle = run.running ? '巡检中' : run.cancelled ? '已取消' : '巡检完成'
     const visibleItems = run.items.filter(
-      (item) => resultFilter === 'all' || item.phase === 'error' || item.phase === 'missing',
+      (item) =>
+        resultFilter === 'all' ||
+        item.phase === 'error' ||
+        item.phase === 'missing' ||
+        item.phase === 'unknown',
     )
 
     return (
@@ -344,13 +411,7 @@ export function PatrolPage({
                 <Button icon="sliders" onClick={resetRun}>
                   调整范围
                 </Button>
-                <Button
-                  variant="primary"
-                  icon="patrol"
-                  onClick={() => {
-                    resetRun()
-                  }}
-                >
+                <Button variant="primary" icon="patrol" onClick={resetRun}>
                   新建巡检
                 </Button>
               </>
@@ -378,8 +439,8 @@ export function PatrolPage({
               />
             </div>
             <div className="fh-wb-row fh-wb-small" style={{ gap: 20 }}>
-              <StatusDot label={`正常 / 无匹配 ${okCount}`} tone="green" />
-              <StatusDot label={`异常 / 缺失 ${issueCount}`} tone="amber" />
+              <StatusDot label={`查询成功（含无匹配） ${queryOkCount}`} tone="green" />
+              <StatusDot label={`异常 / 缺失 / 未知 ${issueCount}`} tone="amber" />
               <StatusDot label={`已取消 ${cancelCount}`} tone="dim" />
             </div>
           </section>
@@ -393,7 +454,7 @@ export function PatrolPage({
                   onChange={setResultFilter}
                   options={[
                     { value: 'all', label: `全部 ${run.items.length}` },
-                    { value: 'issue', label: `异常 / 缺失 ${issueCount}` },
+                    { value: 'issue', label: `异常 / 缺失 / 未知 ${issueCount}` },
                   ]}
                 />
               </div>
@@ -447,7 +508,7 @@ export function PatrolPage({
                             {canOpen ? (
                               <Button
                                 variant="link"
-                                onClick={() => onOpenLogs(item.serverId, run.kind, run.since)}
+                                onClick={() => onOpenPatrolResult(item)}
                               >
                                 查看结果
                               </Button>
@@ -467,7 +528,7 @@ export function PatrolPage({
               <span>
                 {run.cancelled
                   ? '已停止未开始目标并请求取消在途请求；远端进程状态无法仅凭本地取消确认。'
-                  : '有界并发逐台独立执行，某台拒绝或失败时不会自动重试或更换目标补查。'}
+                  : '查询成功仅代表已完成只读日志拉取，不代表目标服务健康或运行中；查看结果直接复用本次巡检快照。'}
               </span>
             </div>
           </section>
@@ -505,7 +566,7 @@ export function PatrolPage({
             <h2>巡检参数</h2>
             <SegmentedControl<LogKind>
               value={kind}
-              onChange={setKind}
+              onChange={onKindChange}
               options={[
                 { value: 'access', label: '访问日志' },
                 { value: 'error', label: '错误日志' },
@@ -515,7 +576,7 @@ export function PatrolPage({
               <SelectField<LogSince>
                 label="时间范围"
                 value={since}
-                onChange={(val) => setSince(val as LogSince)}
+                onChange={(val) => onSinceChange(val as LogSince)}
                 options={[
                   { value: '15m', label: '近 15 分钟' },
                   { value: '30m', label: '近 30 分钟' },
@@ -527,7 +588,7 @@ export function PatrolPage({
               <SelectField<number>
                 label="单机条数上限"
                 value={limit}
-                onChange={(val) => setLimit(Number(val))}
+                onChange={(val) => onLimitChange(Number(val))}
                 options={[
                   { value: 20, label: '最多 20 条' },
                   { value: 50, label: '最多 50 条' },
@@ -538,7 +599,7 @@ export function PatrolPage({
               <SelectField<number>
                 label="并发上限"
                 value={concurrency}
-                onChange={(val) => setConcurrency(Number(val))}
+                onChange={(val) => onConcurrencyChange(Number(val))}
                 options={[
                   { value: 2, label: '并发 2' },
                   { value: 3, label: '并发 3' },

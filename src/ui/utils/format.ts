@@ -198,14 +198,52 @@ export function getRecordBadgeValue(record: LogRecord, kind: 'access' | 'error')
 }
 
 export function isHostRedacted(host: string): boolean {
-  return host.includes('redacted') || host.includes('脱敏') || host === '[ip]' || host.startsWith('[')
+  const trimmed = host.trim()
+  if (!trimmed) return false
+  return (
+    /redacted|omitted|脱敏|\*{3}/i.test(trimmed) ||
+    trimmed === '[ip]' ||
+    /^\[.*\]$/.test(trimmed) ||
+    /^<.*>$/.test(trimmed)
+  )
+}
+
+export function isAssociableHost(host: string): boolean {
+  const trimmed = host.trim()
+  if (!trimmed) return false
+  const lower = trimmed.toLowerCase()
+  if (trimmed === '—' || trimmed === '-' || lower === 'unknown') return false
+  return !isHostRedacted(trimmed)
+}
+
+export function parseTimestampMs(value: string | undefined | null): number | null {
+  if (!value || typeof value !== 'string' || value.trim().length === 0) return null
+  const ms = Date.parse(value)
+  return Number.isFinite(ms) ? ms : null
+}
+
+export function hasAnyLogTruncation(data: {
+  limit_truncated?: boolean
+  output_truncated?: boolean
+  context_truncated?: boolean
+  scan_truncated?: boolean
+  record_truncated?: boolean
+  truncated?: boolean
+}): boolean {
+  return Boolean(
+    data.limit_truncated ||
+      data.output_truncated ||
+      data.context_truncated ||
+      data.scan_truncated ||
+      data.record_truncated ||
+      data.truncated,
+  )
 }
 
 export function isPolicyOrPermissionError(code: string | undefined): boolean {
   return (
     code === 'PERMISSION_DENIED' ||
     code === 'COMMAND_NOT_ALLOWED' ||
-    code === 'REMOTE_COMMAND_FAILED' ||
     code === 'FORBIDDEN' ||
     code === 'SERVER_UNAVAILABLE'
   )
