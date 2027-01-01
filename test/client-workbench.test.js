@@ -700,6 +700,11 @@ async function createInteractiveHarness(entryContents) {
     findByAria(label) {
       return findAll(lastTree, (n) => n.props?.['aria-label'] === label)[0]
     },
+    findForm() {
+      const form = findAll(lastTree, (n) => n.type === 'form')[0]
+      assert.ok(form, 'Form element not found in tree')
+      return form
+    },
     async click(node) {
       assert.ok(node?.props?.onClick, 'Target element has no onClick')
       node.props.onClick({ stopPropagation() {}, preventDefault() {} })
@@ -708,6 +713,16 @@ async function createInteractiveHarness(entryContents) {
     async setChecked(node, checked) {
       assert.ok(node?.props?.onChange, 'Target checkbox has no onChange')
       node.props.onChange({ target: { checked } })
+      await flush()
+    },
+    async setValue(node, value) {
+      assert.ok(node?.props?.onChange, 'Target control has no onChange')
+      node.props.onChange({ target: { value } })
+      await flush()
+    },
+    async submitForm(node) {
+      assert.ok(node?.props?.onSubmit, 'Target form has no onSubmit')
+      node.props.onSubmit({ preventDefault() {} })
       await flush()
     },
   }
@@ -1617,4 +1632,371 @@ test('CLIENT-19 missing runtime metrics display 未获取 (never 0) and diagnosi
   await h.click(h.findButton('故障诊断'))
   assert.equal(diagCalls, afterRun, 'returning to diagnosis must preserve saved bundle')
   assert.match(h.text(), /已确认事实/)
+})
+
+function createDeferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('CLIENT-20 cert/check abort clears loading, preserves cache, and blocks stale responses across all cancellation paths', async () => {
+  const servers = [
+    { id: 's-cert', label: 'Cert Node 1', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+    { id: 's-cert-2', label: 'Cert Node 2', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  const certCalls = []
+  let responder = null
+
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: { pluginName: 'p', pluginVersion: '0.0.1', nodeVersion: 'v24', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 } } },
+    async probeServer(id) { return { success: true, serverId: id, data: { cli_version: 'V1.7.1' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getServiceStatus(id) { return { success: true, serverId: id, data: { status: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getRuntimeStatus(id) { return { success: true, serverId: id, data: { state: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigTest(id) { return { success: true, serverId: id, data: { valid: true }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteList(id) { return { success: true, serverId: id, data: { sites: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteShow() { throw new Error('unused') },
+    async getCertList(id) {
+      return {
+        success: true,
+        serverId: id,
+        data: {
+          renew_before_days: 30,
+          certificates: id === 's-cert'
+            ? [
+                { domain: 'exp.example', issuer: 'CA1', days_left: -3 },
+                { domain: 'soon.example', issuer: 'CA2', days_left: 10 },
+                { domain: 'ok.example', issuer: 'CA3', days_left: 90 },
+              ]
+            : [{ domain: 'other.example', issuer: 'CA4', days_left: 50 }],
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T09:00:00Z',
+      }
+    },
+    async checkCert(id, domain, signal) {
+      const rec = { id, domain, signal }
+      certCalls.push(rec)
+      return responder(id, domain, signal, rec)
+    },
+    async getConfigShow() { throw new Error('unused') },
+    async queryLogs() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'`)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+  await h.click(h.findButton('详情'))
+  await h.click(h.findButton('证书 (3)'))
+
+  // Scenario A: complete ok.example cache, then start exp.example (pending), close drawer, reopen, retry, late-resolve stale promise.
+  responder = async (id, domain) => ({
+    success: true,
+    serverId: id,
+    data: { domain, passed: true, status: 'cached-ok-v1', days_left: 90 },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T09:00:00Z',
+  })
+  await h.click(h.findAllButtons('详情')[2])
+  assert.match(h.text(), /证书详情 · ok\.example/)
+  await h.click(h.findButton('检查此域名'))
+  assert.match(h.text(), /cached-ok-v1/)
+  await h.click(h.findByAria('关闭'))
+
+  const dExp1 = createDeferred()
+  responder = () => dExp1.promise
+  await h.click(h.findAllButtons('详情')[0])
+  assert.match(h.text(), /证书详情 · exp\.example/)
+  await h.click(h.findButton('检查此域名'))
+  const reqExp1 = certCalls[certCalls.length - 1]
+  assert.equal(reqExp1.domain, 'exp.example')
+  assert.equal(reqExp1.signal.aborted, false)
+
+  // Close drawer while exp.example check is in flight
+  await h.click(h.findByAria('关闭'))
+  assert.equal(reqExp1.signal.aborted, true, 'closing cert drawer must abort in-flight check')
+
+  // Reopen exp.example drawer: must NOT stay stuck in loading; button must be enabled and cancelled state shown
+  await h.click(h.findAllButtons('详情')[0])
+  assert.doesNotMatch(h.text(), /检查中\.\.\./, 'reopened cert drawer must not remain stuck in loading')
+  const retryBtn = h.findAllButtons('检查此域名')[0]
+  assert.ok(retryBtn && !retryBtn.props.disabled, 'check button must be re-enabled after abort')
+  assert.match(h.text(), /已取消/)
+
+  // Retry exp.example with a fresh request that succeeds
+  responder = async (id, domain) => ({
+    success: true,
+    serverId: id,
+    data: { domain, passed: true, status: 'fresh-exp-v2', days_left: 12 },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T09:01:00Z',
+  })
+  await h.click(retryBtn)
+  assert.match(h.text(), /fresh-exp-v2/)
+
+  // Stale cancelled request resolves late with different data — must NOT overwrite fresh result
+  dExp1.resolve({
+    success: true,
+    serverId: 's-cert',
+    data: { domain: 'exp.example', passed: false, status: 'stale-exp-v1', days_left: -99 },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T08:59:00Z',
+  })
+  await h.flush()
+  assert.match(h.text(), /fresh-exp-v2/)
+  assert.doesNotMatch(h.text(), /stale-exp-v1/)
+  await h.click(h.findByAria('关闭'))
+
+  // Valid cache for ok.example must still be preserved with zero extra RPC
+  const callsBeforeOkReopen = certCalls.length
+  await h.click(h.findAllButtons('详情')[2])
+  assert.match(h.text(), /cached-ok-v1/)
+  assert.equal(certCalls.length, callsBeforeOkReopen, 'closing drawer must preserve valid cert cache')
+  await h.click(h.findByAria('关闭'))
+
+  // Scenario B: start domain A (exp.example), then start domain B (soon.example) before A finishes
+  const dExp2 = createDeferred()
+  responder = () => dExp2.promise
+  await h.click(h.findAllButtons('详情')[0])
+  await h.click(h.findButton('检查此域名'))
+  const reqExp2 = certCalls[certCalls.length - 1]
+  await h.click(h.findByAria('关闭'))
+  assert.equal(reqExp2.signal.aborted, true)
+
+  // Now check B via manual input (soon.example) while keeping A's previous cancelled status isolated
+  const dSoon1 = createDeferred()
+  responder = () => dSoon1.promise
+  await h.click(h.findAllButtons('详情')[1])
+  await h.click(h.findButton('检查此域名'))
+  const reqSoon1 = certCalls[certCalls.length - 1]
+  assert.equal(reqSoon1.domain, 'soon.example')
+
+  // Scenario C (drawer -> manual switch): while drawer check for soon.example is pending, submit manual check for manual.example
+  const dManual1 = createDeferred()
+  responder = () => dManual1.promise
+  await h.setValue(h.findByAria('要检查证书的域名'), 'manual.example')
+  await h.submitForm(h.findForm())
+  const reqManual1 = certCalls[certCalls.length - 1]
+  assert.equal(reqManual1.domain, 'manual.example')
+  assert.equal(reqSoon1.signal.aborted, true, 'starting manual check must abort prior drawer check')
+
+  // Reverse (manual -> drawer switch): start drawer check on soon.example while manual.example is pending
+  responder = async (id, domain) => ({
+    success: true,
+    serverId: id,
+    data: { domain, passed: true, status: 'soon-fresh-ok', days_left: 10 },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T09:02:00Z',
+  })
+  await h.click(h.findButton('检查此域名'))
+  assert.equal(reqManual1.signal.aborted, true, 'starting drawer check must abort prior manual check')
+  assert.match(h.text(), /soon-fresh-ok/)
+  await h.click(h.findByAria('关闭'))
+  // Manual check input for manual.example must NOT remain stuck in loading
+  assert.doesNotMatch(h.text(), /检查中\.\.\./, 'manual cert check must not remain stuck after aborted by drawer check')
+  assert.match(h.text(), /已取消/)
+  const manualSubmitBtn = h.findAllButtons('检查证书')[0]
+  assert.ok(manualSubmitBtn && !manualSubmitBtn.props.disabled, 'manual submit button must be enabled again')
+
+  // Late resolve of aborted manual/drawer requests must not overwrite anything
+  dExp2.resolve({
+    success: true,
+    serverId: 's-cert',
+    data: { domain: 'exp.example', passed: false, status: 'stale-exp-v2', days_left: -50 },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T08:58:00Z',
+  })
+  dSoon1.resolve({
+    success: true,
+    serverId: 's-cert',
+    data: { domain: 'soon.example', passed: false, status: 'stale-soon-v1', days_left: -1 },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T08:58:00Z',
+  })
+  dManual1.resolve({
+    success: true,
+    serverId: 's-cert',
+    data: { domain: 'manual.example', passed: false, status: 'stale-manual-v1', days_left: -1 },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T08:58:00Z',
+  })
+  await h.flush()
+  assert.doesNotMatch(h.text(), /stale-manual-v1/)
+  await h.click(h.findAllButtons('详情')[1])
+  assert.match(h.text(), /soon-fresh-ok/)
+  assert.doesNotMatch(h.text(), /stale-soon-v1/)
+  await h.click(h.findByAria('关闭'))
+
+  // Scenario D: switching server cancels in-flight cert check; returning clears loading and retains valid cache
+  const dManualSwitch = createDeferred()
+  responder = () => dManualSwitch.promise
+  await h.setValue(h.findByAria('要检查证书的域名'), 'switch.example')
+  await h.submitForm(h.findForm())
+  const reqSwitch = certCalls[certCalls.length - 1]
+  assert.equal(reqSwitch.domain, 'switch.example')
+  assert.equal(reqSwitch.signal.aborted, false)
+
+  await h.setValue(h.findByAria('目标服务器'), 's-cert-2')
+  assert.equal(reqSwitch.signal.aborted, true, 'switching server must abort in-flight cert check')
+
+  // Return to s-cert -> certs tab -> switch.example must not be stuck in loading, ok.example cache still intact
+  const callsBeforeReturn = certCalls.length
+  await h.setValue(h.findByAria('目标服务器'), 's-cert')
+  await h.click(h.findButton('证书 (3)'))
+  assert.equal(certCalls.length, callsBeforeReturn, 'must not auto-retry cancelled cert check')
+  await h.setValue(h.findByAria('要检查证书的域名'), 'switch.example')
+  assert.doesNotMatch(h.text(), /检查中\.\.\./, 'switch.example must not stay stuck in loading after server switch')
+  assert.match(h.text(), /已取消/)
+  assert.ok(!h.findAllButtons('检查证书')[0].props.disabled)
+
+  await h.click(h.findAllButtons('详情')[2])
+  assert.match(h.text(), /cached-ok-v1/)
+})
+
+test('CLIENT-21 site/show and config/show aborts clear loading, preserve valid cache, and block stale responses', async () => {
+  const servers = [
+    { id: 's-cfg-1', label: 'Node 1', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+    { id: 's-cfg-2', label: 'Node 2', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  const siteCalls = []
+  const cfgCalls = []
+  let siteResponder = null
+  let cfgResponder = null
+
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: { pluginName: 'p', pluginVersion: '0.0.1', nodeVersion: 'v24', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 } } },
+    async probeServer(id) { return { success: true, serverId: id, data: { cli_version: 'V1.7.1' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getServiceStatus(id) { return { success: true, serverId: id, data: { status: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getRuntimeStatus(id) { return { success: true, serverId: id, data: { state: 'running' }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigTest(id) { return { success: true, serverId: id, data: { valid: true, warnings: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getSiteList(id) {
+      return {
+        success: true,
+        serverId: id,
+        data: { sites: [{ name: 'web-a', server_name: 'a.example', listen: 443, enabled: true }, { name: 'web-b', server_name: 'b.example', listen: 80, enabled: true }] },
+        error: null,
+        untrusted: true,
+        observedAt: '2026-12-31T09:00:00Z',
+      }
+    },
+    async getSiteShow(id, name, signal) {
+      siteCalls.push({ id, name, signal })
+      return siteResponder(id, name, signal)
+    },
+    async getCertList(id) { return { success: true, serverId: id, data: { certificates: [] }, error: null, untrusted: true, observedAt: '2026-12-31T09:00:00Z' } },
+    async getConfigShow(id, signal) {
+      cfgCalls.push({ id, signal })
+      return cfgResponder(id, signal)
+    },
+    async checkCert() { throw new Error('unused') },
+    async queryLogs() { throw new Error('unused') },
+  }
+
+  const h = await createInteractiveHarness(`export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'`)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+  await h.click(h.findButton('详情'))
+
+  // Site/show: cache web-b, start pending web-a, close drawer, reopen -> must NOT stay stuck loading, web-b cache stays intact
+  await h.click(h.findButton('站点 (2)'))
+  siteResponder = async (id, name) => ({
+    success: true,
+    serverId: id,
+    data: { name, merged: false, server: { listen: [80], server_name: 'b-cached.example' } },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T09:00:00Z',
+  })
+  await h.click(h.findAllButtons('查看详情')[1])
+  assert.match(h.text(), /b-cached\.example/)
+  await h.click(h.findByAria('关闭'))
+
+  const dSiteA = createDeferred()
+  siteResponder = () => dSiteA.promise
+  await h.click(h.findAllButtons('查看详情')[0])
+  const reqSiteA = siteCalls[siteCalls.length - 1]
+  await h.click(h.findByAria('关闭'))
+  assert.equal(reqSiteA.signal.aborted, true, 'closing site drawer must abort in-flight request')
+
+  // Opening web-b reuses cache with zero extra RPC
+  const siteCallsBeforeB = siteCalls.length
+  await h.click(h.findAllButtons('查看详情')[1])
+  assert.equal(siteCalls.length, siteCallsBeforeB, 'web-b cache must remain intact')
+  assert.match(h.text(), /b-cached\.example/)
+  await h.click(h.findByAria('关闭'))
+
+  // Reopening web-a must be cancelled (not loading) and retry must succeed without stale overwrite
+  siteResponder = async (id, name) => ({
+    success: true,
+    serverId: id,
+    data: { name, merged: false, server: { listen: [443], server_name: 'a-fresh.example' } },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T09:01:00Z',
+  })
+  await h.click(h.findAllButtons('查看详情')[0])
+  assert.match(h.text(), /a-fresh\.example/)
+  dSiteA.resolve({
+    success: true,
+    serverId: 's-cfg-1',
+    data: { name: 'web-a', merged: false, server: { listen: [443], server_name: 'a-stale.example' } },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T08:59:00Z',
+  })
+  await h.flush()
+  assert.match(h.text(), /a-fresh\.example/)
+  assert.doesNotMatch(h.text(), /a-stale\.example/)
+  await h.click(h.findByAria('关闭'))
+
+  // Config/show: start loading on s-cfg-1, switch server to s-cfg-2, switch back -> must be cancelled, not loading
+  await h.click(h.findButton('配置'))
+  const dCfg1 = createDeferred()
+  cfgResponder = () => dCfg1.promise
+  await h.click(h.findButton('加载配置'))
+  const reqCfg1 = cfgCalls[cfgCalls.length - 1]
+  assert.equal(reqCfg1.id, 's-cfg-1')
+  assert.equal(reqCfg1.signal.aborted, false)
+
+  await h.setValue(h.findByAria('目标服务器'), 's-cfg-2')
+  assert.equal(reqCfg1.signal.aborted, true, 'switching server must abort in-flight config/show')
+
+  await h.setValue(h.findByAria('目标服务器'), 's-cfg-1')
+  await h.click(h.findButton('配置'))
+  assert.doesNotMatch(h.text(), /正在读取只读配置安全投影/, 'config/show must not remain stuck in loading after server switch')
+  assert.match(h.text(), /已取消本次配置读取/)
+
+  cfgResponder = async (id) => ({
+    success: true,
+    serverId: id,
+    data: { source: 'disk', projection_mode: 'sanitized-structured', redacted: true, config: { cfg_marker: 'fresh_cfg_v2' } },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T09:02:00Z',
+  })
+  await h.click(h.findButton('加载配置'))
+  assert.match(h.text(), /fresh_cfg_v2/)
+  dCfg1.resolve({
+    success: true,
+    serverId: 's-cfg-1',
+    data: { source: 'disk', projection_mode: 'sanitized-structured', redacted: true, config: { cfg_marker: 'stale_cfg_v1' } },
+    error: null,
+    untrusted: true,
+    observedAt: '2026-12-31T08:58:00Z',
+  })
+  await h.flush()
+  assert.match(h.text(), /fresh_cfg_v2/)
+  assert.doesNotMatch(h.text(), /stale_cfg_v1/)
 })

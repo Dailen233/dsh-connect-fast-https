@@ -13,7 +13,7 @@ import type {
 import { computeCertMeta, formatTimestamp, formatTimezoneLabel } from '../utils/format'
 import { Button, DetailList } from './Controls'
 import { DetailDrawer } from './DetailDrawer'
-import { LoadingState, ProblemPanel } from './StateFeedback'
+import { InfoBanner, LoadingState, ProblemPanel } from './StateFeedback'
 import { StatusDot, Tag } from './StatusTag'
 
 export function CertDetailDrawer({
@@ -24,6 +24,7 @@ export function CertDetailDrawer({
   checkState,
   onClose,
   onCheckDomain,
+  onCancelCheck,
 }: {
   open: boolean
   cert: CertItem | null
@@ -32,6 +33,7 @@ export function CertDetailDrawer({
   checkState: AsyncState<OperationResult<CertCheckData>>
   onClose: () => void
   onCheckDomain: (domain: string) => void
+  onCancelCheck?: () => void
 }) {
   if (!cert) {
     return (
@@ -120,14 +122,19 @@ export function CertDetailDrawer({
           {checkState.phase === 'idle' ? (
             <p style={{ marginTop: 8 }}>尚未对此域名发起检查。点击右上角「检查此域名」可按需触发只读检查。</p>
           ) : checkState.phase === 'loading' ? (
-            <LoadingState label={`正在检查 ${meta.primaryDomain} 证书状态...`} />
+            <LoadingState label={`正在检查 ${meta.primaryDomain} 证书状态...`} onCancel={onCancelCheck} />
+          ) : checkState.phase === 'cancelled' ? (
+            <InfoBanner tone="blue">
+              已取消本次证书检查，点击右上角「检查此域名」可重新检查。
+            </InfoBanner>
           ) : checkState.phase === 'error' && checkState.error ? (
             <ProblemPanel
               code={checkState.error.code}
               message={checkState.error.message}
               onRetry={meta.primaryDomain !== '—' ? () => onCheckDomain(meta.primaryDomain) : undefined}
             />
-          ) : checkData ? (
+          ) : null}
+          {checkState.phase !== 'loading' && checkState.phase !== 'error' && checkData ? (
             <>
               <DetailList
                 items={[

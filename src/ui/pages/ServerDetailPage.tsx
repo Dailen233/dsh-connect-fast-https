@@ -46,7 +46,7 @@ import { Button, KeyValueList, SegmentedControl, SelectField } from '../componen
 import { MetricStrip } from '../components/MetricCard'
 import { PageHeader } from '../components/PageHeader'
 import { SiteDetailDrawer } from '../components/SiteDetailDrawer'
-import { EmptyState, InfoBanner, ProblemPanel, SkeletonLines } from '../components/StateFeedback'
+import { EmptyState, InfoBanner, LoadingState, ProblemPanel, SkeletonLines } from '../components/StateFeedback'
 import { StatusDot, Tag } from '../components/StatusTag'
 
 const DETAIL_KEYS = ['probe', 'service', 'runtime', 'configTest', 'sites', 'certs'] as const
@@ -147,6 +147,29 @@ function summarizeDetailObservation(
 
 function metricValue(val: number | null | undefined): string {
   return typeof val === 'number' && Number.isFinite(val) ? String(val) : '未获取'
+}
+
+/**
+ * Transitions in-flight (`phase === 'loading'`) entries to `'cancelled'`
+ * without discarding any completed cache (`success` / `error` / `idle`) or
+ * previously fetched `data`.
+ */
+function settleLoadingMapEntries<T>(
+  prev: Record<string, AsyncState<T>>,
+  targetKey?: string,
+): Record<string, AsyncState<T>> {
+  let changed = false
+  let next: Record<string, AsyncState<T>> | null = null
+  const keys = targetKey !== undefined ? [targetKey] : Object.keys(prev)
+  for (const key of keys) {
+    const entry = prev[key]
+    if (entry && entry.phase === 'loading') {
+      if (!next) next = { ...prev }
+      next[key] = { ...entry, phase: 'cancelled' }
+      changed = true
+    }
+  }
+  return changed && next ? next : prev
 }
 
 export function ServerDetailPage({
@@ -337,12 +360,33 @@ export function ServerDetailPage({
     onRecordObservation(summarizeDetailObservation(serverId, next, new Date().toISOString()))
   }, [onRecordObservation, serverId])
 
+  const cancelInFlightSiteDetail = useCallback(() => {
+    siteAbortRef.current?.abort()
+    siteAbortRef.current = null
+    siteSeqRef.current += 1
+    setSiteCache((prev) => settleLoadingMapEntries(prev))
+  }, [])
+
+  const cancelInFlightCertCheck = useCallback(() => {
+    certAbortRef.current?.abort()
+    certAbortRef.current = null
+    certSeqRef.current += 1
+    setCertCheckMap((prev) => settleLoadingMapEntries(prev))
+  }, [])
+
+  const cancelInFlightConfigShow = useCallback(() => {
+    configAbortRef.current?.abort()
+    configAbortRef.current = null
+    configSeqRef.current += 1
+    setConfigShowMap((prev) => settleLoadingMapEntries(prev))
+  }, [])
+
   useEffect(() => {
     setSelectedSiteName(null)
     setSelectedCert(null)
-    siteAbortRef.current?.abort()
-    certAbortRef.current?.abort()
-    configAbortRef.current?.abort()
+    cancelInFlightSiteDetail()
+    cancelInFlightCertCheck()
+    cancelInFlightConfigShow()
     if (!serverId) return
     void loadAll(serverId)
     return () => {
@@ -351,7 +395,7 @@ export function ServerDetailPage({
       certAbortRef.current?.abort()
       configAbortRef.current?.abort()
     }
-  }, [loadAll, serverId])
+  }, [cancelInFlightCertCheck, cancelInFlightConfigShow, cancelInFlightSiteDetail, loadAll, serverId])
 
   const loadSiteDetail = useCallback(
     async (targetId: string, name: string, force = false) => {
@@ -365,14 +409,28 @@ export function ServerDetailPage({
       siteAbortRef.current = controller
       const seq = ++siteSeqRef.current
 
-      setSiteCache((prev) => ({
-        ...prev,
-        [cacheKey]: { phase: 'loading', data: prev[cacheKey]?.data ?? null, error: null, updatedAt: prev[cacheKey]?.updatedAt ?? null },
-      }))
+      setSiteCache((prev) => {
+        const settled = settleLoadingMapEntries(prev)
+        return {
+          ...settled,
+          [cacheKey]: {
+            phase: 'loading',
+            data: settled[cacheKey]?.data ?? null,
+            error: null,
+            updatedAt: settled[cacheKey]?.updatedAt ?? null,
+          },
+        }
+      })
 
       try {
         const res = await port.getSiteShow(targetId, name, controller.signal)
-        if (controller.signal.aborted || seq !== siteSeqRef.current) return
+        if (seq !== siteSeqRef.current) return
+        if (controller.signal.aborted) {
+          if (siteAbortRef.current === controller) siteAbortRef.current = null
+          setSiteCache((prev) => settleLoadingMapEntries(prev, cacheKey))
+          return
+        }
+        if (siteAbortRef.current === controller) siteAbortRef.current = null
         setSiteCache((prev) => ({
           ...prev,
           [cacheKey]: {
@@ -383,14 +441,13 @@ export function ServerDetailPage({
           },
         }))
       } catch (error) {
-        if (controller.signal.aborted || seq !== siteSeqRef.current) return
-        if (isAbortError(error, controller.signal)) {
-          setSiteCache((prev) => ({
-            ...prev,
-            [cacheKey]: { ...(prev[cacheKey] ?? createIdleState()), phase: 'cancelled' },
-          }))
+        if (seq !== siteSeqRef.current) return
+        if (controller.signal.aborted || isAbortError(error, controller.signal)) {
+          if (siteAbortRef.current === controller) siteAbortRef.current = null
+          setSiteCache((prev) => settleLoadingMapEntries(prev, cacheKey))
           return
         }
+        if (siteAbortRef.current === controller) siteAbortRef.current = null
         setSiteCache((prev) => ({
           ...prev,
           [cacheKey]: {
@@ -423,14 +480,28 @@ export function ServerDetailPage({
       certAbortRef.current = controller
       const seq = ++certSeqRef.current
 
-      setCertCheckMap((prev) => ({
-        ...prev,
-        [key]: { phase: 'loading', data: prev[key]?.data ?? null, error: null, updatedAt: prev[key]?.updatedAt ?? null },
-      }))
+      setCertCheckMap((prev) => {
+        const settled = settleLoadingMapEntries(prev)
+        return {
+          ...settled,
+          [key]: {
+            phase: 'loading',
+            data: settled[key]?.data ?? null,
+            error: null,
+            updatedAt: settled[key]?.updatedAt ?? null,
+          },
+        }
+      })
 
       try {
         const res = await port.checkCert(serverId, domain, controller.signal)
-        if (controller.signal.aborted || seq !== certSeqRef.current) return
+        if (seq !== certSeqRef.current) return
+        if (controller.signal.aborted) {
+          if (certAbortRef.current === controller) certAbortRef.current = null
+          setCertCheckMap((prev) => settleLoadingMapEntries(prev, key))
+          return
+        }
+        if (certAbortRef.current === controller) certAbortRef.current = null
         setCertCheckMap((prev) => ({
           ...prev,
           [key]: {
@@ -441,14 +512,13 @@ export function ServerDetailPage({
           },
         }))
       } catch (error) {
-        if (controller.signal.aborted || seq !== certSeqRef.current) return
-        if (isAbortError(error, controller.signal)) {
-          setCertCheckMap((prev) => ({
-            ...prev,
-            [key]: { ...(prev[key] ?? createIdleState()), phase: 'cancelled' },
-          }))
+        if (seq !== certSeqRef.current) return
+        if (controller.signal.aborted || isAbortError(error, controller.signal)) {
+          if (certAbortRef.current === controller) certAbortRef.current = null
+          setCertCheckMap((prev) => settleLoadingMapEntries(prev, key))
           return
         }
+        if (certAbortRef.current === controller) certAbortRef.current = null
         setCertCheckMap((prev) => ({
           ...prev,
           [key]: {
@@ -471,14 +541,28 @@ export function ServerDetailPage({
       configAbortRef.current = controller
       const seq = ++configSeqRef.current
 
-      setConfigShowMap((prev) => ({
-        ...prev,
-        [targetId]: { phase: 'loading', data: prev[targetId]?.data ?? null, error: null, updatedAt: prev[targetId]?.updatedAt ?? null },
-      }))
+      setConfigShowMap((prev) => {
+        const settled = settleLoadingMapEntries(prev)
+        return {
+          ...settled,
+          [targetId]: {
+            phase: 'loading',
+            data: settled[targetId]?.data ?? null,
+            error: null,
+            updatedAt: settled[targetId]?.updatedAt ?? null,
+          },
+        }
+      })
 
       try {
         const res = await port.getConfigShow(targetId, controller.signal)
-        if (controller.signal.aborted || seq !== configSeqRef.current) return
+        if (seq !== configSeqRef.current) return
+        if (controller.signal.aborted) {
+          if (configAbortRef.current === controller) configAbortRef.current = null
+          setConfigShowMap((prev) => settleLoadingMapEntries(prev, targetId))
+          return
+        }
+        if (configAbortRef.current === controller) configAbortRef.current = null
         setConfigShowMap((prev) => ({
           ...prev,
           [targetId]: {
@@ -489,14 +573,13 @@ export function ServerDetailPage({
           },
         }))
       } catch (error) {
-        if (controller.signal.aborted || seq !== configSeqRef.current) return
-        if (isAbortError(error, controller.signal)) {
-          setConfigShowMap((prev) => ({
-            ...prev,
-            [targetId]: { ...(prev[targetId] ?? createIdleState()), phase: 'cancelled' },
-          }))
+        if (seq !== configSeqRef.current) return
+        if (controller.signal.aborted || isAbortError(error, controller.signal)) {
+          if (configAbortRef.current === controller) configAbortRef.current = null
+          setConfigShowMap((prev) => settleLoadingMapEntries(prev, targetId))
           return
         }
+        if (configAbortRef.current === controller) configAbortRef.current = null
         setConfigShowMap((prev) => ({
           ...prev,
           [targetId]: {
@@ -939,13 +1022,24 @@ export function ServerDetailPage({
                       </Button>
                     </form>
 
+                    {manualCertCheckState.phase === 'loading' ? (
+                      <LoadingState
+                        label={`正在检查 ${certCheckInput.trim()} 证书状态...`}
+                        onCancel={cancelInFlightCertCheck}
+                      />
+                    ) : manualCertCheckState.phase === 'cancelled' ? (
+                      <InfoBanner tone="blue">
+                        已取消本次证书检查，点击「检查证书」可重新检查。
+                      </InfoBanner>
+                    ) : null}
+
                     {manualCertCheckState.phase === 'error' && manualCertCheckState.error ? (
                       <ProblemPanel
                         code={manualCertCheckState.error.code}
                         message={manualCertCheckState.error.message}
                         onRetry={() => void runCertCheck(certCheckInput)}
                       />
-                    ) : manualCertCheckState.phase === 'success' && manualCertCheckState.data?.data ? (
+                    ) : manualCertCheckState.data?.success && manualCertCheckState.data.data ? (
                       <div className="fh-wb-evidence" style={{ marginTop: 0 }}>
                         <div className="fh-wb-row">
                           <h3>检查结果 · {manualCertCheckState.data.data.domain ?? certCheckInput.trim()}</h3>
@@ -1054,13 +1148,7 @@ export function ServerDetailPage({
                     configTestState={current.configTest}
                     configShowState={configShowState}
                     onLoadConfig={() => void loadConfigShow(serverId)}
-                    onCancelConfig={() => {
-                      configAbortRef.current?.abort()
-                      setConfigShowMap((prev) => ({
-                        ...prev,
-                        [serverId]: { ...(prev[serverId] ?? createIdleState()), phase: 'cancelled' },
-                      }))
-                    }}
+                    onCancelConfig={cancelInFlightConfigShow}
                     onRetryTest={() => retryOne('configTest')}
                   />
                 )}
@@ -1220,22 +1308,13 @@ export function ServerDetailPage({
         listItem={activeSiteItem}
         state={activeSiteState}
         onClose={() => {
-          siteAbortRef.current?.abort()
+          cancelInFlightSiteDetail()
           setSelectedSiteName(null)
         }}
         onRefresh={() => {
           if (serverId && selectedSiteName) void loadSiteDetail(serverId, selectedSiteName, true)
         }}
-        onCancel={() => {
-          siteAbortRef.current?.abort()
-          if (serverId && selectedSiteName) {
-            const key = `${serverId}::${selectedSiteName}`
-            setSiteCache((prev) => ({
-              ...prev,
-              [key]: { ...(prev[key] ?? createIdleState()), phase: 'cancelled' },
-            }))
-          }
-        }}
+        onCancel={cancelInFlightSiteDetail}
       />
 
       <CertDetailDrawer
@@ -1245,10 +1324,11 @@ export function ServerDetailPage({
         timezone={timezone}
         checkState={activeCertCheckState}
         onClose={() => {
-          certAbortRef.current?.abort()
+          cancelInFlightCertCheck()
           setSelectedCert(null)
         }}
         onCheckDomain={(domain) => void runCertCheck(domain)}
+        onCancelCheck={cancelInFlightCertCheck}
       />
     </>
   )
