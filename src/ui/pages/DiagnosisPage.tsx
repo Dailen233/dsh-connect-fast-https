@@ -865,47 +865,54 @@ export function DiagnosisPage({
           </section>
         ) : (
           <>
-            <MetricStrip
-              items={[
-                {
-                  icon: 'ok',
-                  label: '已确认事实',
-                  value: activeBundle.facts.length,
-                  unit: '项',
-                  tone: activeBundle.facts.length > 0 ? 'green' : 'dim',
-                },
-                {
-                  icon: 'warn',
-                  label: '502 请求 (样本)',
-                  value: error502Metric.value,
-                  unit: error502Metric.unit,
-                  tone: error502Metric.tone,
-                },
-                {
-                  icon: 'block',
-                  label: '权限 / 策略拒绝',
-                  value: activeBundle.denials.length,
-                  unit: '项',
-                  tone: activeBundle.denials.length > 0 ? 'amber' : 'dim',
-                },
-                {
-                  icon: 'clock',
-                  label: '日志时间覆盖',
-                  value: coverageMetric.value,
-                  tone: coverageMetric.tone,
-                },
-              ]}
-            />
+            <section className="fh-wb-panel">
+              <div className="fh-wb-bar">
+                <h2>诊断摘要</h2>
+                <small>
+                  完成于 {formatTimestamp(activeBundle.completedAt, timezone)}{' '}
+                  {formatTimezoneLabel(timezone)}
+                </small>
+              </div>
+              <MetricStrip
+                items={[
+                  {
+                    icon: 'ok',
+                    label: '已确认事实',
+                    value: activeBundle.facts.length,
+                    unit: '项',
+                    tone: activeBundle.facts.length > 0 ? 'green' : 'dim',
+                  },
+                  {
+                    icon: 'warn',
+                    label: '502 请求 (样本)',
+                    value: error502Metric.value,
+                    unit: error502Metric.unit,
+                    tone: error502Metric.tone,
+                  },
+                  {
+                    icon: 'block',
+                    label: '权限 / 策略拒绝',
+                    value: activeBundle.denials.length,
+                    unit: '项',
+                    tone: activeBundle.denials.length > 0 ? 'amber' : 'dim',
+                  },
+                  {
+                    icon: 'clock',
+                    label: '日志时间覆盖',
+                    value: coverageMetric.value,
+                    tone: coverageMetric.tone,
+                  },
+                ]}
+              />
+            </section>
 
             <div className="fh-wb-split">
               <div className="fh-wb-stack">
                 <section className="fh-wb-panel fh-wb-tier-facts">
                   <div className="fh-wb-bar">
-                    <h2>已确认事实</h2>
-                    <small>
-                      {formatTimestamp(activeBundle.completedAt, timezone)}{' '}
-                      {formatTimezoneLabel(timezone)}
-                    </small>
+                    <h2>关键发现</h2>
+                    <Tag>{`已确认事实 ${activeBundle.facts.length}`}</Tag>
+                    <small>事实、拒绝与执行失败分层呈现</small>
                   </div>
                   <div className="fh-wb-box">
                     {activeBundle.facts.length === 0 ? (
@@ -923,7 +930,7 @@ export function DiagnosisPage({
 
                 <section className="fh-wb-panel">
                   <div className="fh-wb-bar">
-                    <h2>事件时间线与相关性线索</h2>
+                    <h2>事件时间线</h2>
                     <div className="fh-wb-right fh-wb-flex" style={{ gap: 8 }}>
                       <SegmentedControl<'all' | 'access' | 'error'>
                         ariaLabel="时间线类型筛选"
@@ -980,7 +987,7 @@ export function DiagnosisPage({
                 {selectedEvent ? (
                   <section className="fh-wb-panel">
                     <div className="fh-wb-bar">
-                      <h2>线索详情</h2>
+                      <h2>证据详情</h2>
                       <small>{selectedEvent.kind === 'error' ? '错误日志' : '访问日志'}</small>
                     </div>
                     <div className="fh-wb-box">
@@ -1051,7 +1058,8 @@ export function DiagnosisPage({
 
                 <section className="fh-wb-panel">
                   <div className="fh-wb-bar">
-                    <h2>证据缺口与未确认事项</h2>
+                    <h2>未确认事项</h2>
+                    <Tag>{`缺口 ${activeBundle.gaps.length}`}</Tag>
                   </div>
                   <div className="fh-wb-box">
                     {activeBundle.gaps.length === 0 ? (

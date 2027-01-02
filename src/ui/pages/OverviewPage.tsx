@@ -201,7 +201,11 @@ export function OverviewPage({
         const obs = observations[server.id]
         return (
           <div className="fh-wb-actions">
-            <Button variant="link" onClick={() => onOpenDetail(server.id, 'metrics')}>
+            <Button
+              variant="link"
+              className="fh-wb-btn-row-primary"
+              onClick={() => onOpenDetail(server.id, 'metrics')}
+            >
               详情
             </Button>
             <Button variant="link" onClick={() => onOpenDetail(server.id, 'config')}>
@@ -267,7 +271,7 @@ export function OverviewPage({
                 label="已授权"
                 value={counts.total}
                 unit="个目标"
-                detail={`已加载宿主授权只读目标（未检测 ${counts.untested} 个）`}
+                detail={`宿主授权只读目标（未检测 ${counts.untested} 个）`}
               />
               <MetricTile
                 icon="ok"
@@ -277,8 +281,8 @@ export function OverviewPage({
                 unit="个目标"
                 detail={
                   counts.cancelled > 0
-                    ? `含已取消 ${counts.cancelled} 个（不计入查询成功）`
-                    : '仅统计本会话内实际执行过只读查询的目标'
+                    ? `含已取消 ${counts.cancelled} 个（不计为成功）`
+                    : '本会话已执行只读查询的目标'
                 }
               />
               <MetricTile
@@ -287,7 +291,7 @@ export function OverviewPage({
                 label="异常 / 受限"
                 value={counts.issue}
                 unit="个目标"
-                detail="含部分完成、权限不足、策略拒绝、缺失、未知或失败"
+                detail="部分完成、拒绝、缺失、未知或失败"
               />
             </div>
 

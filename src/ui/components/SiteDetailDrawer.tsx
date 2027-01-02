@@ -13,7 +13,7 @@ import type {
 } from '../../contracts/workbench'
 import { Button, DetailList } from './Controls'
 import { DetailDrawer } from './DetailDrawer'
-import { InfoBanner, LoadingState, ProblemPanel } from './StateFeedback'
+import { CompactAlert, InfoBanner, LoadingState } from './StateFeedback'
 import { StatusDot, Tag } from './StatusTag'
 
 function formatListen(value: unknown): string {
@@ -126,7 +126,7 @@ export function SiteDetailDrawer({
           <LoadingState label="正在按需读取 site show 脱敏详情..." onCancel={onCancel} />
         ) : state.phase === 'error' && state.error ? (
           <>
-            <ProblemPanel
+            <CompactAlert
               code={state.error.code}
               message={state.error.message}
               onRetry={onRefresh}

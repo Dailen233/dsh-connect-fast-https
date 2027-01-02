@@ -2000,3 +2000,163 @@ test('CLIENT-21 site/show and config/show aborts clear loading, preserve valid c
   assert.match(h.text(), /fresh_cfg_v2/)
   assert.doesNotMatch(h.text(), /stale_cfg_v1/)
 })
+
+test('CLIENT-22 logs remote query dirty banner tracks unsent edits with zero auto-RPC and ignores local filters', async () => {
+  const servers = [
+    { id: 's-log-1', label: 'Log Node 1', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+    { id: 's-log-2', label: 'Log Node 2', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  const queryCalls = []
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: { pluginName: 'p', pluginVersion: '0.0.1', nodeVersion: 'v24', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 } } },
+    async probeServer() { throw new Error('unused') },
+    async getServiceStatus() { throw new Error('unused') },
+    async getRuntimeStatus() { throw new Error('unused') },
+    async getConfigTest() { throw new Error('unused') },
+    async getConfigShow() { throw new Error('unused') },
+    async getSiteList() { throw new Error('unused') },
+    async getSiteShow() { throw new Error('unused') },
+    async getCertList() { throw new Error('unused') },
+    async checkCert() { throw new Error('unused') },
+    async queryLogs(params) {
+      queryCalls.push(params)
+      return {
+        success: true,
+        serverId: params.server,
+        data: {
+          server: params.server,
+          action: params.action,
+          records: [
+            { time: '2027-01-02T08:00:00Z', status: 502, method: 'GET', path: '/alpha', host: 'a.example' },
+            { time: '2027-01-02T08:05:00Z', status: 200, method: 'GET', path: '/beta', host: 'b.example' },
+          ],
+          returned_count: 2,
+          source_state: 'scanned',
+          range_complete: true,
+          scan_truncated: false,
+          output_truncated: false,
+          limit_truncated: false,
+          record_truncated: false,
+          context_truncated: false,
+          truncated: false,
+          warnings: [],
+        },
+        error: null,
+        untrusted: true,
+        observedAt: '2027-01-02T08:06:00Z',
+      }
+    },
+  }
+
+  const h = await createInteractiveHarness(`export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'`)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+  await h.click(h.findButton('日志中心'))
+  await h.click(h.findButton('查询日志'))
+  assert.equal(queryCalls.length, 1)
+  assert.doesNotMatch(h.text(), /查询条件已修改/)
+
+  // Modifying remote params (`since`, `limit`, `domain`, `status`) must NOT auto-RPC
+  await h.setValue(h.findByAria('时间范围'), '6h')
+  assert.equal(queryCalls.length, 1, 'editing since must not trigger auto-RPC')
+  assert.match(h.text(), /查询条件已修改/)
+  assert.match(h.text(), /上次生效条件：访问日志 · 近 30 分钟 · limit 50/)
+
+  // Reverting back to match active snapshot clears the banner
+  await h.setValue(h.findByAria('时间范围'), '30m')
+  assert.doesNotMatch(h.text(), /查询条件已修改/)
+
+  // Modifying domain + limit + status shows dirty banner; Restore resets cleanly with 0 RPC
+  await h.setValue(h.findByAria('条数上限'), '200')
+  await h.setValue(h.findByAria('服务端域名过滤'), 'a.example')
+  await h.setValue(h.findByAria('服务端状态码过滤'), '5xx')
+  assert.equal(queryCalls.length, 1)
+  assert.match(h.text(), /查询条件已修改/)
+  await h.click(h.findButton('恢复条件'))
+  assert.equal(queryCalls.length, 1, 'restoring params must not trigger RPC')
+  assert.doesNotMatch(h.text(), /查询条件已修改/)
+
+  // Local sample filter must NOT trigger dirty banner
+  await h.setValue(h.findByAria('样本内搜索'), 'alpha')
+  assert.doesNotMatch(h.text(), /查询条件已修改/)
+  assert.equal(queryCalls.length, 1)
+
+  // Explicit re-query sends the new remote params and clears banner
+  await h.setValue(h.findByAria('时间范围'), '24h')
+  await h.setValue(h.findByAria('条数上限'), '100')
+  assert.match(h.text(), /查询条件已修改/)
+  await h.click(h.findButton('重新查询'))
+  assert.equal(queryCalls.length, 2)
+  assert.equal(queryCalls[1].since, '24h')
+  assert.equal(queryCalls[1].limit, 100)
+  assert.doesNotMatch(h.text(), /查询条件已修改/)
+
+  // Switching server clears active snapshot and banner (no cross-server bleed)
+  await h.setValue(h.findByAria('时间范围'), '15m')
+  assert.match(h.text(), /查询条件已修改/)
+  await h.setValue(h.findByAria('当前服务器'), 's-log-2')
+  assert.doesNotMatch(h.text(), /查询条件已修改/)
+  assert.doesNotMatch(h.text(), /\/alpha/)
+})
+
+test('CLIENT-23 patrol displays segmented progress metrics and settings organizes 5 sections with zero-RPC prefs', async () => {
+  const servers = [
+    { id: 'p-1', label: 'Node 1', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+    { id: 'p-2', label: 'Node 2', mode: 'ssh', operations: 'read-only', permissions: { read: true, writeConfig: false, lifecycle: false, commandTimeoutSecs: 30, defaultServer: false } },
+  ]
+  let rpcCount = 0
+  const port = {
+    dataMode: 'live',
+    async listServers() { return { servers, host: { pluginName: 'dsh-connect-fast-https', pluginVersion: '0.0.1', nodeVersion: 'v24.22.3', readonly: true, defaultServerStatus: 'unset', commandTimeoutSecs: 30, maxReadBytes: 262144 } } },
+    async probeServer() { rpcCount++; throw new Error('unused') },
+    async getServiceStatus() { rpcCount++; throw new Error('unused') },
+    async getRuntimeStatus() { rpcCount++; throw new Error('unused') },
+    async getConfigTest() { rpcCount++; throw new Error('unused') },
+    async getConfigShow() { rpcCount++; throw new Error('unused') },
+    async getSiteList() { rpcCount++; throw new Error('unused') },
+    async getSiteShow() { rpcCount++; throw new Error('unused') },
+    async getCertList() { rpcCount++; throw new Error('unused') },
+    async checkCert() { rpcCount++; throw new Error('unused') },
+    async queryLogs(params) {
+      rpcCount++
+      if (params.server === 'p-2') {
+        return { success: false, serverId: params.server, data: null, error: { code: 'PERMISSION_DENIED', message: 'denied' }, untrusted: true, observedAt: '2027-01-02T08:00:00Z' }
+      }
+      return {
+        success: true,
+        serverId: params.server,
+        data: { server: params.server, action: params.action, records: [{ time: '2027-01-02T08:00:00Z', status: 200, method: 'GET', path: '/ok', host: 'a.example' }], returned_count: 1, source_state: 'scanned', range_complete: true, scan_truncated: false, output_truncated: false, limit_truncated: false, record_truncated: false, context_truncated: false, truncated: false, warnings: [] },
+        error: null,
+        untrusted: true,
+        observedAt: '2027-01-02T08:00:00Z',
+      }
+    },
+  }
+
+  const h = await createInteractiveHarness(`export { WorkbenchApp } from './src/ui/pages/WorkbenchApp.tsx'`)
+  await h.mount(() => React.createElement(h.exports.WorkbenchApp, { port, host: { hostTheme: 'light' } }))
+  await h.click(h.findButton('多机巡检'))
+  await h.setChecked(h.findByAria('p-1'), true)
+  await h.setChecked(h.findByAria('p-2'), true)
+  await h.click(h.findButton('开始巡检'))
+  const pt = h.text()
+  assert.match(pt, /执行完成率100%/)
+  assert.match(pt, /查询成功率（非健康度）50%/)
+  assert.match(pt, /实际耗时/)
+  assert.match(pt, /仅失败 1/)
+  assert.match(pt, /查询成功 1/)
+
+  // Settings 5 sections + zero-RPC local display preference change
+  await h.click(h.findByAria('插件设置'))
+  const st = h.text()
+  assert.match(st, /基本信息/)
+  assert.match(st, /显示偏好/)
+  assert.match(st, /服务器与授权/)
+  assert.match(st, /运行限制/)
+  assert.match(st, /关于 Fast-Https/)
+
+  const beforePrefs = rpcCount
+  await h.setValue(h.findByAria('表格密度'), 'dense')
+  await h.setValue(h.findByAria('界面主题'), 'dark')
+  assert.equal(rpcCount, beforePrefs, 'changing local display prefs must trigger zero RPC')
+})

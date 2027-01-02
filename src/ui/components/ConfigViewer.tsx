@@ -14,7 +14,7 @@ import type {
 } from '../../contracts/workbench'
 import { describeError } from '../utils/format'
 import { Button, DetailList, SearchInput, SegmentedControl } from './Controls'
-import { InfoBanner, LoadingState, ProblemPanel } from './StateFeedback'
+import { CompactAlert, InfoBanner, LoadingState } from './StateFeedback'
 import { StatusDot, Tag } from './StatusTag'
 
 type ConfigViewMode = 'tree' | 'json'
@@ -277,7 +277,7 @@ export function ConfigViewer({
       ) : configShowState.phase === 'cancelled' ? (
         <InfoBanner tone="blue">已取消本次配置读取，点击「加载配置」可重试。</InfoBanner>
       ) : configShowState.phase === 'error' && configShowState.error ? (
-        <ProblemPanel
+        <CompactAlert
           code={configShowState.error.code}
           message={configShowState.error.message}
           onRetry={onLoadConfig}

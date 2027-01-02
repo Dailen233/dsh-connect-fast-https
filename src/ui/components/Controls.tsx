@@ -195,3 +195,36 @@ export function TruncatedText({
     </span>
   )
 }
+
+export interface ProgressSegment {
+  key: string
+  label: string
+  count: number
+  tone: 'green' | 'amber' | 'red' | 'dim' | 'blue'
+}
+
+export function SegmentedProgressBar({
+  total,
+  segments,
+  ariaLabel = '执行进度分布',
+}: {
+  total: number
+  segments: readonly ProgressSegment[]
+  ariaLabel?: string
+}) {
+  const safeTotal = Math.max(1, total)
+  return (
+    <div className="fh-wb-segbar" role="img" aria-label={ariaLabel}>
+      {segments.map((seg) =>
+        seg.count > 0 ? (
+          <div
+            key={seg.key}
+            className={`fh-wb-segbar-seg fh-wb-segbar-${seg.tone}`}
+            style={{ width: `${(seg.count / safeTotal) * 100}%` }}
+            title={`${seg.label}: ${seg.count} / ${total}`}
+          />
+        ) : null,
+      )}
+    </div>
+  )
+}

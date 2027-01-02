@@ -120,6 +120,43 @@ export function InfoBanner({
   )
 }
 
+export function CompactAlert({
+  code,
+  message,
+  titleOverride,
+  onRetry,
+  defaultOpen = false,
+}: {
+  code: string
+  message?: string | null
+  titleOverride?: string
+  onRetry?: () => void
+  defaultOpen?: boolean
+}) {
+  const meta = describeError(code)
+  return (
+    <div className={`fh-wb-alert fh-wb-alert-${meta.tone === 'red' ? 'red' : meta.tone === 'blue' ? 'blue' : 'amber'}`} role="alert">
+      <div className="fh-wb-alert-head">
+        <Icon name={code === 'ABORTED' ? 'stop' : 'warn'} />
+        <strong className="fh-wb-alert-title">{titleOverride ?? meta.title}</strong>
+        <code className="fh-wb-alert-code">{code}</code>
+        {onRetry ? (
+          <Button mini className="fh-wb-right" onClick={onRetry}>
+            重新查询
+          </Button>
+        ) : null}
+      </div>
+      <details className="fh-wb-alert-details" open={defaultOpen || undefined}>
+        <summary>查看说明与处理建议</summary>
+        <div className="fh-wb-alert-body">
+          {message ? <p>{message}</p> : null}
+          <p>{meta.suggestion}</p>
+        </div>
+      </details>
+    </div>
+  )
+}
+
 export function DemoNotice({ children }: { children: ReactNode }) {
   return <InfoBanner tone="blue">{children}</InfoBanner>
 }

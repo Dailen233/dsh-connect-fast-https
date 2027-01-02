@@ -139,6 +139,8 @@ export function WorkbenchApp({
               servers={state.servers}
               hostInfo={state.hostInfo}
               selectedId={state.selectedSettingsId}
+              prefs={state.prefs}
+              onUpdatePrefs={state.updatePrefs}
               onSelect={state.setSelectedSettingsId}
               onOpenDetail={(id) => state.openServerDetail(id, 'settings')}
               onOpenPrefsDrawer={() => state.setDrawer({ kind: 'prefs' })}
