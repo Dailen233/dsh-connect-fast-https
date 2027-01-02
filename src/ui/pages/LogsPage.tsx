@@ -357,6 +357,42 @@ export function LogsPage({
     activeSnapshot?.result.success ? activeSnapshot.result.data : null
   const records: LogRecord[] = activeData?.records ?? []
 
+  // Detect unsent remote query edits against the currently displayed snapshot (zero auto-RPC).
+  const isQueryDirty = useMemo(() => {
+    if (!activeSnapshot || activeSnapshot.params.action !== kind) return false
+    const eff = activeSnapshot.params
+    const effDomain = (eff.domain ?? '').trim()
+    const effStatus = eff.action === 'access' ? (eff.status ?? '').trim() : ''
+    const curDomain = serverDomain.trim()
+    const curStatus = kind === 'access' ? serverStatus.trim() : ''
+    return (
+      eff.since !== since ||
+      eff.limit !== limit ||
+      effDomain !== curDomain ||
+      effStatus !== curStatus
+    )
+  }, [activeSnapshot, kind, limit, serverDomain, serverStatus, since])
+
+  const restoreSnapshotParams = useCallback(() => {
+    if (!activeSnapshot) return
+    setKind(activeSnapshot.params.action)
+    setSince(activeSnapshot.params.since)
+    setLimit(activeSnapshot.params.limit)
+    setServerDomain(activeSnapshot.params.domain ?? '')
+    setServerStatus(activeSnapshot.params.action === 'access' ? (activeSnapshot.params.status ?? '') : '')
+  }, [activeSnapshot])
+
+  const formatEffectiveSummary = (params: LogQueryParams): string => {
+    const parts = [
+      params.action === 'error' ? '错误日志' : '访问日志',
+      formatSinceLabel(params.since),
+      `limit ${params.limit}`,
+      params.domain ? `域名 ${params.domain}` : '',
+      params.action === 'access' && params.status ? `状态 ${params.status}` : '',
+    ].filter(Boolean)
+    return parts.join(' · ')
+  }
+
   const hostOptions = useMemo(() => {
     const hosts = Array.from(new Set(records.map((r) => getRecordHost(r).toLowerCase()))).filter(
       (h) => h !== '—',
@@ -523,6 +559,7 @@ export function LogsPage({
             </button>
 
             <div className="fh-wb-right fh-wb-flex" style={{ flexWrap: 'wrap', padding: '8px 0' }}>
+              <span className="fh-wb-filter-caption">远端查询</span>
               <SelectField<LogSince>
                 label="时间范围"
                 value={since}
@@ -549,7 +586,7 @@ export function LogsPage({
               <input
                 type="text"
                 className="fh-wb-select"
-                style={{ width: 150, cursor: 'text' }}
+                style={{ width: 146, cursor: 'text' }}
                 aria-label="服务端域名过滤"
                 placeholder="域名过滤（可选）"
                 value={serverDomain}
@@ -573,6 +610,24 @@ export function LogsPage({
               ) : null}
             </div>
           </div>
+
+          {isQueryDirty && activeSnapshot ? (
+            <div className="fh-wb-dirty-bar" role="status" aria-live="polite">
+              <Icon name="warn" />
+              <strong>查询条件已修改</strong>
+              <span className="fh-wb-dirty-meta">
+                当前展示结果仍基于上次生效条件：{formatEffectiveSummary(activeSnapshot.params)}
+              </span>
+              <div className="fh-wb-right fh-wb-flex">
+                <Button mini onClick={restoreSnapshotParams}>
+                  恢复条件
+                </Button>
+                <Button variant="primary" mini icon="search" onClick={() => triggerQuery()}>
+                  重新查询
+                </Button>
+              </div>
+            </div>
+          ) : null}
 
           {phase === 'idle' ? (
             <EmptyState
@@ -796,13 +851,13 @@ export function LogsPage({
 
               <div className="fh-wb-boundary-row">
                 <Tag>{`source_state: ${activeData.source_state}`}</Tag>
-                <Tag>{`range_complete: ${String(activeData.range_complete)}`}</Tag>
-                <Tag icon={activeData.limit_truncated ? 'warn' : undefined}>
-                  {`limit_truncated: ${String(activeData.limit_truncated)}`}
-                </Tag>
-                <Tag icon={activeData.context_truncated ? 'warn' : undefined}>
-                  {`context_truncated: ${String(activeData.context_truncated)}`}
-                </Tag>
+                <Tag>{`范围完整: ${activeData.range_complete ? '是' : '否'}`}</Tag>
+                {activeData.limit_truncated ? (
+                  <Tag icon="warn">limit_truncated: true</Tag>
+                ) : null}
+                {activeData.context_truncated ? (
+                  <Tag icon="warn">context_truncated: true</Tag>
+                ) : null}
                 {activeData.output_truncated ? (
                   <Tag icon="warn">output_truncated: true</Tag>
                 ) : null}
@@ -811,6 +866,13 @@ export function LogsPage({
                 ) : null}
                 {activeData.record_truncated ? (
                   <Tag icon="warn">record_truncated: true</Tag>
+                ) : null}
+                {!activeData.limit_truncated &&
+                !activeData.context_truncated &&
+                !activeData.output_truncated &&
+                !activeData.scan_truncated &&
+                !activeData.record_truncated ? (
+                  <small>未触发截断标记</small>
                 ) : null}
                 <Button
                   variant="link"
@@ -831,6 +893,7 @@ export function LogsPage({
             <div className="fh-wb-split-logs">
               <div style={{ minWidth: 0 }}>
                 <div className="fh-wb-toolbar">
+                  <span className="fh-wb-filter-caption">本地筛选 · 0 RPC</span>
                   <SearchInput
                     label="样本内搜索"
                     placeholder={

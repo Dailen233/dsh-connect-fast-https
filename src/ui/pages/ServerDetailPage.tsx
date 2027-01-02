@@ -46,7 +46,7 @@ import { Button, KeyValueList, SegmentedControl, SelectField } from '../componen
 import { MetricStrip } from '../components/MetricCard'
 import { PageHeader } from '../components/PageHeader'
 import { SiteDetailDrawer } from '../components/SiteDetailDrawer'
-import { EmptyState, InfoBanner, LoadingState, ProblemPanel, SkeletonLines } from '../components/StateFeedback'
+import { CompactAlert, EmptyState, InfoBanner, LoadingState, SkeletonLines } from '../components/StateFeedback'
 import { StatusDot, Tag } from '../components/StatusTag'
 
 const DETAIL_KEYS = ['probe', 'service', 'runtime', 'configTest', 'sites', 'certs'] as const
@@ -842,6 +842,39 @@ export function ServerDetailPage({
         <div className="fh-wb-split">
           <div className="fh-wb-stack">
             <section className="fh-wb-panel">
+              <div className="fh-wb-identity-bar">
+                <span className="fh-wb-identity-item">
+                  <span>服务器</span>
+                  <b>{server?.label || serverId}</b>
+                  <code className="fh-wb-code">{serverId}</code>
+                </span>
+                <span className="fh-wb-identity-item">
+                  <span>连接</span>
+                  <b>{server?.mode === 'local' ? '本机' : 'SSH'}</b>
+                  <Tag>只读</Tag>
+                </span>
+                <span className="fh-wb-identity-item">
+                  <span>CLI</span>
+                  <b>{probeData?.cli_version ?? '未获取'}</b>
+                </span>
+                <span className="fh-wb-identity-item">
+                  <span>服务版本</span>
+                  <b>
+                    {probeData?.server_version !== undefined
+                      ? String(probeData.server_version ?? 'null')
+                      : '未获取'}
+                  </b>
+                </span>
+                <span className="fh-wb-identity-item fh-wb-right">
+                  {anyLoading ? <small>刷新中...</small> : null}
+                  <Button variant="link" mini onClick={() => onOpenLogs(serverId, 'access')}>
+                    日志中心
+                  </Button>
+                  <Button variant="link" mini onClick={() => onOpenSettings(serverId)}>
+                    设置
+                  </Button>
+                </span>
+              </div>
               <div className="fh-wb-bar">
                 <h2>服务器信息</h2>
                 <small>
@@ -850,7 +883,6 @@ export function ServerDetailPage({
                     : current.probe.phase === 'loading'
                       ? '探测版本中...'
                       : '版本未获取'}
-                  {anyLoading ? ' · 刷新中' : ''}
                 </small>
               </div>
               <div className="fh-wb-box">
@@ -874,45 +906,88 @@ export function ServerDetailPage({
                   ) : current.runtime.phase === 'cancelled' ? (
                     <InfoBanner tone="blue">已取消本次运行时快照查询。</InfoBanner>
                   ) : current.runtime.phase === 'error' && current.runtime.error ? (
-                    <ProblemPanel
+                    <CompactAlert
                       code={current.runtime.error.code}
                       message={current.runtime.error.message}
                       onRetry={() => retryOne('runtime')}
                     />
                   ) : runtimeData ? (
-                    <KeyValueList
-                      items={[
-                        {
-                          key: '运行时状态',
-                          value: (
-                            <StatusDot
-                              label={runtimeStateText || '未知'}
-                              tone={runtimeStateText === 'running' ? 'green' : 'amber'}
-                            />
-                          ),
-                        },
-                        { key: '进程 ID', value: metricValue(runtimeData.pid) },
-                        {
-                          key: '启动时间',
-                          value: runtimeData.started_at
-                            ? `${formatTimestamp(runtimeData.started_at, timezone, { includeDate: true })} ${formatTimezoneLabel(timezone)}`
-                            : '未获取',
-                        },
-                        { key: '运行时长', value: formatDuration(runtimeUptime) },
-                        { key: '当前连接数', value: metricValue(runtimeConnActive) },
-                        { key: '累计连接数', value: metricValue(runtimeConnAccepted) },
-                        { key: '已关闭 / 拒绝连接', value: `${metricValue(runtimeConnClosed)} / ${metricValue(runtimeConnRejected)}` },
-                        { key: '当前活跃请求', value: metricValue(runtimeReqActive) },
-                        { key: '累计请求数', value: metricValue(runtimeReqTotal) },
-                        {
-                          key: '观测时间',
-                          value: runtimeData.observed_at
-                            ? `${formatTimestamp(runtimeData.observed_at, timezone, { includeDate: true })} ${formatTimezoneLabel(timezone)}`
-                            : '未获取',
-                        },
-                        { key: '站点 / 证书摘要', value: `${siteList !== null ? `${siteList.length} 个站点` : '站点未获取'} · 证书 ${certSummaryText}` },
-                      ]}
-                    />
+                    <div className="fh-wb-metric-groups">
+                      <div className="fh-wb-mgroup">
+                        <div className="fh-wb-mgroup-title">进程信息</div>
+                        <div className="fh-wb-mgroup-list">
+                          <div className="fh-wb-mgroup-row">
+                            <span>运行时状态</span>
+                            <b>
+                              <StatusDot
+                                label={runtimeStateText || '未知'}
+                                tone={runtimeStateText === 'running' ? 'green' : 'amber'}
+                              />
+                            </b>
+                          </div>
+                          <div className="fh-wb-mgroup-row">
+                            <span>进程 ID</span>
+                            <b>{metricValue(runtimeData.pid)}</b>
+                          </div>
+                          <div className="fh-wb-mgroup-row">
+                            <span>运行时长</span>
+                            <b>{formatDuration(runtimeUptime)}</b>
+                          </div>
+                          <div className="fh-wb-mgroup-row">
+                            <span>启动时间</span>
+                            <b>
+                              {runtimeData.started_at
+                                ? `${formatTimestamp(runtimeData.started_at, timezone, { includeDate: true })} ${formatTimezoneLabel(timezone)}`
+                                : '未获取'}
+                            </b>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="fh-wb-mgroup">
+                        <div className="fh-wb-mgroup-title">连接指标</div>
+                        <div className="fh-wb-mgroup-list">
+                          <div className="fh-wb-mgroup-row">
+                            <span>当前连接数</span>
+                            <b>{metricValue(runtimeConnActive)}</b>
+                          </div>
+                          <div className="fh-wb-mgroup-row">
+                            <span>累计连接数</span>
+                            <b>{metricValue(runtimeConnAccepted)}</b>
+                          </div>
+                          <div className="fh-wb-mgroup-row">
+                            <span>已关闭 / 拒绝</span>
+                            <b>{`${metricValue(runtimeConnClosed)} / ${metricValue(runtimeConnRejected)}`}</b>
+                          </div>
+                          <div className="fh-wb-mgroup-row">
+                            <span>站点 / 证书</span>
+                            <b>{`${siteList !== null ? `${siteList.length} 站` : '未获取'} · ${certSummaryText}`}</b>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="fh-wb-mgroup">
+                        <div className="fh-wb-mgroup-title">请求指标</div>
+                        <div className="fh-wb-mgroup-list">
+                          <div className="fh-wb-mgroup-row">
+                            <span>当前活跃请求</span>
+                            <b>{metricValue(runtimeReqActive)}</b>
+                          </div>
+                          <div className="fh-wb-mgroup-row">
+                            <span>累计请求数</span>
+                            <b>{metricValue(runtimeReqTotal)}</b>
+                          </div>
+                          <div className="fh-wb-mgroup-row">
+                            <span>观测时间</span>
+                            <b>
+                              {runtimeData.observed_at
+                                ? `${formatTimestamp(runtimeData.observed_at, timezone, { includeDate: true })} ${formatTimezoneLabel(timezone)}`
+                                : '未获取'}
+                            </b>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   ) : (
                     <EmptyState icon="pulse" title="暂无运行指标" description="点击刷新全部以获取快照。" />
                   )
@@ -922,7 +997,7 @@ export function ServerDetailPage({
                   ) : current.sites.phase === 'cancelled' ? (
                     <InfoBanner tone="blue">已取消本次站点列表查询。</InfoBanner>
                   ) : current.sites.phase === 'error' && current.sites.error ? (
-                    <ProblemPanel
+                    <CompactAlert
                       code={current.sites.error.code}
                       message={current.sites.error.message}
                       onRetry={() => retryOne('sites')}
@@ -1034,7 +1109,7 @@ export function ServerDetailPage({
                     ) : null}
 
                     {manualCertCheckState.phase === 'error' && manualCertCheckState.error ? (
-                      <ProblemPanel
+                      <CompactAlert
                         code={manualCertCheckState.error.code}
                         message={manualCertCheckState.error.message}
                         onRetry={() => void runCertCheck(certCheckInput)}
@@ -1075,7 +1150,7 @@ export function ServerDetailPage({
                     ) : current.certs.phase === 'cancelled' ? (
                       <InfoBanner tone="blue">已取消本次证书列表查询。</InfoBanner>
                     ) : current.certs.phase === 'error' && current.certs.error ? (
-                      <ProblemPanel
+                      <CompactAlert
                         code={current.certs.error.code}
                         message={current.certs.error.message}
                         onRetry={() => retryOne('certs')}
@@ -1154,7 +1229,9 @@ export function ServerDetailPage({
                 )}
               </div>
             </section>
+          </div>
 
+          <div className="fh-wb-stack">
             <section className="fh-wb-panel">
               <div className="fh-wb-bar">
                 <h2>服务状态（独立维度）</h2>
@@ -1168,18 +1245,11 @@ export function ServerDetailPage({
                 ) : current.service.phase === 'cancelled' ? (
                   <StatusDot label="已取消" tone="dim" />
                 ) : current.service.phase === 'error' && current.service.error ? (
-                  <>
-                    <div className="fh-wb-row">
-                      <StatusDot
-                        label={describeError(current.service.error.code).title}
-                        tone={describeError(current.service.error.code).tone}
-                      />
-                      <code>{current.service.error.code}</code>
-                    </div>
-                    <p style={{ marginTop: 8 }}>
-                      {current.service.error.message}。此项失败不会覆盖其他已获授权维度的查询结果。
-                    </p>
-                  </>
+                  <CompactAlert
+                    code={current.service.error.code}
+                    message={`${current.service.error.message}。此项失败不会覆盖其他已获授权维度的查询结果。`}
+                    onRetry={() => retryOne('service')}
+                  />
                 ) : serviceData ? (
                   <KeyValueList
                     items={[
@@ -1195,47 +1265,6 @@ export function ServerDetailPage({
                 ) : (
                   <p>等待查询结果。</p>
                 )}
-              </div>
-            </section>
-          </div>
-
-          <div className="fh-wb-stack">
-            <section className="fh-wb-panel">
-              <div className="fh-wb-bar">
-                <h2>连接与版本信息</h2>
-              </div>
-              <div className="fh-wb-box">
-                <KeyValueList
-                  items={[
-                    { key: '名称', value: server?.label || serverId },
-                    { key: '精确 ID', value: serverId },
-                    { key: '连接方式', value: server?.mode === 'local' ? '本机' : 'SSH' },
-                    { key: '授权范围', value: '只读' },
-                    { key: 'CLI 版本', value: probeData?.cli_version ?? '未获取' },
-                    {
-                      key: '服务版本',
-                      value:
-                        probeData?.server_version !== undefined
-                          ? String(probeData.server_version ?? 'null')
-                          : '未获取',
-                    },
-                    {
-                      key: '更新时间',
-                      value: current.probe.updatedAt
-                        ? `${formatTimestamp(current.probe.updatedAt, timezone)} ${formatTimezoneLabel(timezone)}`
-                        : '未获取',
-                    },
-                  ]}
-                />
-                <hr />
-                <div className="fh-wb-row">
-                  <Button variant="link" onClick={() => onOpenLogs(serverId, 'access')}>
-                    打开日志中心
-                  </Button>
-                  <Button variant="link" onClick={() => onOpenSettings(serverId)}>
-                    查看连接设置
-                  </Button>
-                </div>
               </div>
             </section>
 

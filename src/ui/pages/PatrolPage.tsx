@@ -20,7 +20,7 @@ import {
   type WorkbenchTimezone,
 } from '../../contracts/workbench'
 import { describeError, formatSinceLabel, formatTimestamp, hasAnyLogTruncation } from '../utils/format'
-import { Button, SegmentedControl, SelectField } from '../components/Controls'
+import { Button, SegmentedControl, SegmentedProgressBar, SelectField } from '../components/Controls'
 import { Icon } from '../components/Icons'
 import { PageHeader } from '../components/PageHeader'
 import { EmptyState, InfoBanner } from '../components/StateFeedback'
@@ -96,7 +96,7 @@ export function PatrolPage({
   onRecordObservation: (obs: ServerObservation) => void
   onOpenPatrolResult: (item: PatrolItemState) => void
 }) {
-  const [resultFilter, setResultFilter] = useState<'all' | 'issue'>('all')
+  const [resultFilter, setResultFilter] = useState<'all' | 'issue' | 'failed' | 'ok'>('all')
 
   const allSelected = servers.length > 0 && servers.every((s) => selection.has(s.id))
 
@@ -135,6 +135,8 @@ export function PatrolPage({
     const myRunId = ++runIdRef.current
     const workerCount = Math.max(1, Math.min(3, concurrency, selectedIds.length))
 
+    const startedAt = new Date().toISOString()
+    const startedMs = Date.now()
     setResultFilter('all')
     onRunChange({
       kind,
@@ -143,6 +145,7 @@ export function PatrolPage({
       concurrency: workerCount,
       running: true,
       cancelled: false,
+      startedAt,
       items: selectedIds.map((serverId) => ({
         serverId,
         phase: 'queued',
@@ -354,11 +357,15 @@ export function PatrolPage({
 
     await Promise.allSettled(workers)
     if (myRunId !== runIdRef.current) return
+    const completedAt = new Date().toISOString()
+    const durationMs = Math.max(0, Date.now() - startedMs)
     onRunChange((prev) =>
       prev
         ? {
             ...prev,
             running: false,
+            completedAt,
+            durationMs,
             items: prev.items.map((item) =>
               item.phase === 'queued' || item.phase === 'running'
                 ? { ...item, phase: 'cancelled', summary: '已取消' }
@@ -411,23 +418,26 @@ export function PatrolPage({
   if (run) {
     const settled = run.items.filter((i) => i.phase !== 'queued' && i.phase !== 'running').length
     const queryOkCount = run.items.filter((i) => i.phase === 'success' || i.phase === 'empty').length
-    const issueCount = run.items.filter(
-      (i) =>
-        i.phase === 'error' ||
-        i.phase === 'missing' ||
-        i.phase === 'unknown' ||
-        i.phase === 'restricted',
+    const errorOnlyCount = run.items.filter((i) => i.phase === 'error').length
+    const restrictedCount = run.items.filter(
+      (i) => i.phase === 'missing' || i.phase === 'unknown' || i.phase === 'restricted',
     ).length
+    const issueCount = errorOnlyCount + restrictedCount
     const cancelCount = run.items.filter((i) => i.phase === 'cancelled').length
+    const completionPct = Math.round((settled * 100) / Math.max(1, run.items.length))
+    const successPct = Math.round((queryOkCount * 100) / Math.max(1, run.items.length))
     const statusTitle = run.running ? '巡检中' : run.cancelled ? '已取消' : '巡检完成'
-    const visibleItems = run.items.filter(
-      (item) =>
-        resultFilter === 'all' ||
+    const visibleItems = run.items.filter((item) => {
+      if (resultFilter === 'all') return true
+      if (resultFilter === 'failed') return item.phase === 'error'
+      if (resultFilter === 'ok') return item.phase === 'success' || item.phase === 'empty'
+      return (
         item.phase === 'error' ||
         item.phase === 'missing' ||
         item.phase === 'unknown' ||
-        item.phase === 'restricted',
-    )
+        item.phase === 'restricted'
+      )
+    })
 
     return (
       <>
@@ -464,16 +474,47 @@ export function PatrolPage({
                 {settled} / {run.items.length}
               </b>
             </div>
-            <div className="fh-wb-progress">
-              <div
-                className="fh-wb-progress-fill"
-                style={{ width: `${(100 * settled) / Math.max(1, run.items.length)}%` }}
-              />
-            </div>
-            <div className="fh-wb-row fh-wb-small" style={{ gap: 20 }}>
+            <SegmentedProgressBar
+              total={run.items.length}
+              ariaLabel={`巡检分段进度：成功 ${queryOkCount}，受限 ${restrictedCount}，失败 ${errorOnlyCount}，取消 ${cancelCount}`}
+              segments={[
+                { key: 'ok', label: '查询成功', count: queryOkCount, tone: 'green' },
+                { key: 'restricted', label: '受限/缺失/未知', count: restrictedCount, tone: 'amber' },
+                { key: 'error', label: '失败', count: errorOnlyCount, tone: 'red' },
+                { key: 'cancel', label: '已取消', count: cancelCount, tone: 'dim' },
+              ]}
+            />
+            <div className="fh-wb-row fh-wb-small" style={{ gap: 18 }}>
               <StatusDot label={`查询成功（含无匹配） ${queryOkCount}`} tone="green" />
               <StatusDot label={`异常 / 缺失 / 受限 / 未知 ${issueCount}`} tone="amber" />
+              {errorOnlyCount > 0 ? <StatusDot label={`失败 ${errorOnlyCount}`} tone="red" /> : null}
               <StatusDot label={`已取消 ${cancelCount}`} tone="dim" />
+            </div>
+            <div className="fh-wb-patrol-metrics">
+              <div className="fh-wb-patrol-kpi">
+                <small>执行完成率</small>
+                <b>{`${completionPct}%`}</b>
+              </div>
+              <div className="fh-wb-patrol-kpi">
+                <small>查询成功率（非健康度）</small>
+                <b>{`${successPct}%`}</b>
+              </div>
+              <div className="fh-wb-patrol-kpi">
+                <small>完成时间</small>
+                <b>{run.completedAt ? formatTimestamp(run.completedAt, timezone) : run.running ? '执行中' : '—'}</b>
+              </div>
+              <div className="fh-wb-patrol-kpi">
+                <small>实际耗时</small>
+                <b>
+                  {typeof run.durationMs === 'number'
+                    ? run.durationMs >= 1000
+                      ? `${(run.durationMs / 1000).toFixed(1)} 秒`
+                      : `${run.durationMs} ms`
+                    : run.running
+                      ? '计时中'
+                      : '—'}
+                </b>
+              </div>
             </div>
           </section>
 
@@ -481,12 +522,14 @@ export function PatrolPage({
             <div className="fh-wb-toolbar">
               <h2>逐台结果</h2>
               <div className="fh-wb-right">
-                <SegmentedControl<'all' | 'issue'>
+                <SegmentedControl<'all' | 'issue' | 'failed' | 'ok'>
                   value={resultFilter}
                   onChange={setResultFilter}
                   options={[
                     { value: 'all', label: `全部 ${run.items.length}` },
                     { value: 'issue', label: `异常 / 缺失 / 受限 / 未知 ${issueCount}` },
+                    { value: 'failed', label: `仅失败 ${errorOnlyCount}` },
+                    { value: 'ok', label: `查询成功 ${queryOkCount}` },
                   ]}
                 />
               </div>

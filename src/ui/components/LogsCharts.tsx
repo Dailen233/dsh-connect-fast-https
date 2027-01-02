@@ -259,20 +259,23 @@ export function LogsCharts({
                 ))}
               </div>
               <div className="fh-wb-legend">
-                {distribution.slice(0, 6).map((item) => (
-                  <button
-                    key={item.code}
-                    type="button"
-                    className="fh-wb-swatch"
-                    data-active={localStatus === item.code ? 'true' : undefined}
-                    onClick={() => onSelectLocalStatus(localStatus === item.code ? '' : item.code)}
-                  >
-                    <span className="fh-wb-swatch-box" style={{ background: item.color }} />
-                    <span>
-                      {item.code} <b>× {item.count}</b>
-                    </span>
-                  </button>
-                ))}
+                {distribution.slice(0, 6).map((item) => {
+                  const pct = Math.round((item.count * 100) / Math.max(1, records.length))
+                  return (
+                    <button
+                      key={item.code}
+                      type="button"
+                      className="fh-wb-swatch"
+                      data-active={localStatus === item.code ? 'true' : undefined}
+                      onClick={() => onSelectLocalStatus(localStatus === item.code ? '' : item.code)}
+                    >
+                      <span className="fh-wb-swatch-box" style={{ background: item.color }} />
+                      <span>
+                        {item.code} <b>× {item.count}</b> <small>({pct}%)</small>
+                      </span>
+                    </button>
+                  )
+                })}
               </div>
             </div>
           </>
@@ -330,12 +333,21 @@ export function LogsCharts({
           ) : (
             <Tag>仅统计当前返回样本</Tag>
           )}
-          <span className="fh-wb-right fh-wb-small" aria-live="polite">
+          <span className="fh-wb-right fh-wb-flex fh-wb-small" aria-live="polite" style={{ gap: 8 }}>
             {hoveredBucket
               ? `${hoveredBucket.label} · 共 ${hoveredBucket.count} 条${hoveredBucket.errorCount > 0 ? `（异常 ${hoveredBucket.errorCount}）` : ''}`
               : selectedBucket
                 ? `已筛选时间桶：${selectedBucket.label}`
                 : '悬停查看详情，点击柱条联动筛选'}
+            {selectedBucket ? (
+              <button
+                type="button"
+                className="fh-wb-trunc-toggle"
+                onClick={() => onSelectBucket(null)}
+              >
+                清除时间桶
+              </button>
+            ) : null}
           </span>
         </div>
 
@@ -347,57 +359,71 @@ export function LogsCharts({
             </span>
           </div>
         ) : (
-          <div className="fh-wb-trend-bars" role="group" aria-label="日志时间分布柱状图">
-            {trend.buckets.map((bucket) => {
-              const isSelected =
-                selectedBucket !== null &&
-                selectedBucket.startMs === bucket.startMs &&
-                selectedBucket.endMs === bucket.endMs
-              const isEmptyBucket = bucket.count === 0
-              const heightPct = isEmptyBucket ? 0 : Math.max(12, Math.round((bucket.count / maxBucket) * 100))
-              const errPct =
-                bucket.count === 0 ? 0 : Math.round((bucket.errorCount / bucket.count) * 100)
-              return (
-                <button
-                  key={bucket.index}
-                  type="button"
-                  className="fh-wb-trend-col"
-                  data-selected={isSelected ? 'true' : undefined}
-                  data-empty={isEmptyBucket ? 'true' : undefined}
-                  disabled={isEmptyBucket}
-                  aria-label={
-                    isEmptyBucket
-                      ? `${bucket.label} 无返回样本记录`
-                      : `${bucket.label}，共 ${bucket.count} 条，其中异常 ${bucket.errorCount} 条`
-                  }
-                  onMouseEnter={() => setHoveredBucket(bucket)}
-                  onMouseLeave={() => setHoveredBucket(null)}
-                  onFocus={() => setHoveredBucket(bucket)}
-                  onBlur={() => setHoveredBucket(null)}
-                  onClick={() =>
-                    onSelectBucket(
-                      isSelected
-                        ? null
-                        : { startMs: bucket.startMs, endMs: bucket.endMs, label: bucket.label },
-                    )
-                  }
-                >
-                  <span className="fh-wb-trend-track">
-                    {!isEmptyBucket ? (
-                      <span
-                        className="fh-wb-trend-bar"
-                        style={{ height: `${heightPct}%` }}
-                      >
-                        {errPct > 0 ? (
-                          <span className="fh-wb-trend-bar-err" style={{ height: `${errPct}%` }} />
+          <div className="fh-wb-trend-chart">
+            <div className="fh-wb-trend-yaxis" aria-hidden="true">
+              <span>{maxBucket}</span>
+              <span>{Math.round(maxBucket / 2)}</span>
+              <span>0</span>
+            </div>
+            <div className="fh-wb-trend-grid">
+              <div className="fh-wb-trend-bars" role="group" aria-label="日志时间分布柱状图">
+                {trend.buckets.map((bucket) => {
+                  const isSelected =
+                    selectedBucket !== null &&
+                    selectedBucket.startMs === bucket.startMs &&
+                    selectedBucket.endMs === bucket.endMs
+                  const isEmptyBucket = bucket.count === 0
+                  const heightPct = isEmptyBucket ? 0 : Math.max(12, Math.round((bucket.count / maxBucket) * 100))
+                  const errPct =
+                    bucket.count === 0 ? 0 : Math.round((bucket.errorCount / bucket.count) * 100)
+                  return (
+                    <button
+                      key={bucket.index}
+                      type="button"
+                      className="fh-wb-trend-col"
+                      data-selected={isSelected ? 'true' : undefined}
+                      data-empty={isEmptyBucket ? 'true' : undefined}
+                      disabled={isEmptyBucket}
+                      title={
+                        isEmptyBucket
+                          ? `${bucket.label} · 无返回样本`
+                          : `${bucket.label} · ${bucket.count} 条${bucket.errorCount > 0 ? `（异常 ${bucket.errorCount}）` : ''}`
+                      }
+                      aria-label={
+                        isEmptyBucket
+                          ? `${bucket.label} 无返回样本记录`
+                          : `${bucket.label}，共 ${bucket.count} 条，其中异常 ${bucket.errorCount} 条`
+                      }
+                      onMouseEnter={() => setHoveredBucket(bucket)}
+                      onMouseLeave={() => setHoveredBucket(null)}
+                      onFocus={() => setHoveredBucket(bucket)}
+                      onBlur={() => setHoveredBucket(null)}
+                      onClick={() =>
+                        onSelectBucket(
+                          isSelected
+                            ? null
+                            : { startMs: bucket.startMs, endMs: bucket.endMs, label: bucket.label },
+                        )
+                      }
+                    >
+                      <span className="fh-wb-trend-track">
+                        {!isEmptyBucket ? (
+                          <span
+                            className="fh-wb-trend-bar"
+                            style={{ height: `${heightPct}%` }}
+                          >
+                            {errPct > 0 ? (
+                              <span className="fh-wb-trend-bar-err" style={{ height: `${errPct}%` }} />
+                            ) : null}
+                          </span>
                         ) : null}
                       </span>
-                    ) : null}
-                  </span>
-                  <span className="fh-wb-trend-axis">{bucket.label}</span>
-                </button>
-              )
-            })}
+                      <span className="fh-wb-trend-axis">{bucket.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
           </div>
         )}
       </div>

@@ -424,6 +424,9 @@ export interface PatrolRun {
   concurrency: number
   running: boolean
   cancelled: boolean
+  startedAt?: string
+  completedAt?: string
+  durationMs?: number
   items: PatrolItemState[]
 }
 

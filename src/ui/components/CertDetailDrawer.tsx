@@ -13,7 +13,7 @@ import type {
 import { computeCertMeta, formatTimestamp, formatTimezoneLabel } from '../utils/format'
 import { Button, DetailList } from './Controls'
 import { DetailDrawer } from './DetailDrawer'
-import { InfoBanner, LoadingState, ProblemPanel } from './StateFeedback'
+import { CompactAlert, InfoBanner, LoadingState } from './StateFeedback'
 import { StatusDot, Tag } from './StatusTag'
 
 export function CertDetailDrawer({
@@ -128,7 +128,7 @@ export function CertDetailDrawer({
               已取消本次证书检查，点击右上角「检查此域名」可重新检查。
             </InfoBanner>
           ) : checkState.phase === 'error' && checkState.error ? (
-            <ProblemPanel
+            <CompactAlert
               code={checkState.error.code}
               message={checkState.error.message}
               onRetry={meta.primaryDomain !== '—' ? () => onCheckDomain(meta.primaryDomain) : undefined}
