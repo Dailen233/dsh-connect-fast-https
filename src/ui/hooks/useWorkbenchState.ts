@@ -12,12 +12,14 @@ import {
   createIdleState,
   isAbortError,
   type AsyncState,
+  type DiagnosisBundle,
   type LogKind,
   type LogQuerySnapshot,
   type LogSince,
   type LogsNavIntent,
   type PatrolItemState,
   type PatrolRun,
+  type ServerDetailTab,
   type ServerListSnapshot,
   type ServerObservation,
   type WorkbenchDataPort,
@@ -60,6 +62,8 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
   const [patrolLimit, setPatrolLimit] = useState<number>(50)
   const [patrolConcurrency, setPatrolConcurrency] = useState<number>(2)
   const [patrolRun, setPatrolRun] = useState<PatrolRun | null>(null)
+  const [detailTab, setDetailTab] = useState<ServerDetailTab>('metrics')
+  const [diagnosisBundles, setDiagnosisBundles] = useState<Record<string, DiagnosisBundle>>({})
 
   const serversAbortRef = useRef<AbortController | null>(null)
   const serversSeqRef = useRef(0)
@@ -179,12 +183,20 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
     setPage('logs')
   }, [])
 
-  const openServerDetail = useCallback((targetId: string, fromPage?: WorkbenchPageId) => {
-    setDrawer(null)
-    setLogsIntent(null)
-    setServerId(targetId)
-    setPreviousPage(fromPage ?? 'overview')
-    setPage('detail')
+  const openServerDetail = useCallback(
+    (targetId: string, fromPage?: WorkbenchPageId, tab: ServerDetailTab = 'metrics') => {
+      setDrawer(null)
+      setLogsIntent(null)
+      setServerId(targetId)
+      setDetailTab(tab)
+      setPreviousPage(fromPage ?? 'overview')
+      setPage('detail')
+    },
+    [],
+  )
+
+  const recordDiagnosisBundle = useCallback((bundle: DiagnosisBundle) => {
+    setDiagnosisBundles((prev) => ({ ...prev, [bundle.serverId]: bundle }))
   }, [])
 
   const openDiagnosis = useCallback((targetId: string, fromPage?: WorkbenchPageId) => {
@@ -236,6 +248,10 @@ export function useWorkbenchState(port: WorkbenchDataPort, hostTheme: WorkbenchT
     setPatrolRun,
     patrolAbortRef,
     patrolRunIdRef,
+    detailTab,
+    setDetailTab,
+    diagnosisBundles,
+    recordDiagnosisBundle,
     page,
     previousPage,
     serverId,

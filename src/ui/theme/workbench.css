@@ -1312,6 +1312,329 @@
   }
 }
 
+.fh-wb-drawer-lg {
+  width: min(560px, 100%);
+}
+
+/* Truncated text toggle */
+.fh-wb-trunc-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.fh-wb-trunc-toggle {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: var(--fh-blue);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.fh-wb-trunc-toggle:hover {
+  text-decoration: underline;
+}
+
+/* Site / Cert drawers */
+.fh-wb-loc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.fh-wb-loc-item {
+  padding: 10px 12px;
+  border: 1px solid var(--fh-line);
+  border-radius: var(--fh-radius-sm);
+  background: var(--fh-faint);
+}
+
+.fh-wb-cert-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.fh-wb-cert-input {
+  flex: 1 1 240px;
+  min-width: 0;
+  cursor: text;
+}
+
+.fh-wb-check-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--fh-line);
+}
+
+.fh-wb-check-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12.5px;
+}
+
+/* Config viewer (tree + sanitized JSON) */
+.fh-wb-tree {
+  border: 1px solid var(--fh-line);
+  border-radius: var(--fh-radius-sm);
+  background: var(--fh-faint);
+  padding: 8px 0;
+  max-height: 440px;
+  overflow: auto;
+}
+
+.fh-wb-tree-group {
+  min-width: 0;
+}
+
+.fh-wb-tree-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--fh-text);
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.fh-wb-tree-toggle:hover {
+  background: var(--fh-soft);
+}
+
+.fh-wb-tree-caret {
+  width: 12px;
+  color: var(--fh-muted);
+  font-size: 11px;
+  flex: none;
+}
+
+.fh-wb-tree-leaf {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+  overflow-wrap: anywhere;
+}
+
+.fh-wb-tree-key {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  color: var(--fh-blue);
+  font-weight: 500;
+}
+
+.fh-wb-tree-sep {
+  color: var(--fh-muted);
+}
+
+.fh-wb-tree-val {
+  color: var(--fh-text);
+}
+
+.fh-wb-tree-meta {
+  color: var(--fh-muted);
+  margin-left: 4px;
+}
+
+.fh-wb-hit {
+  background: color-mix(in srgb, var(--fh-amber) 24%, transparent);
+  border-radius: 3px;
+  padding: 0 3px;
+}
+
+.fh-wb-json {
+  margin: 0;
+  padding: 14px 16px;
+  border: 1px solid var(--fh-line);
+  border-radius: var(--fh-radius-sm);
+  background: var(--fh-faint);
+  color: var(--fh-text);
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  line-height: 1.6;
+  max-height: 440px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Logs charts (Task E) */
+.fh-wb-charts-wrap {
+  display: flex;
+  flex-direction: column;
+}
+
+.fh-wb-class-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.fh-wb-class-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--fh-line);
+  border-radius: 6px;
+  background: var(--fh-card);
+  color: var(--fh-sub);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.fh-wb-class-chip:hover {
+  border-color: var(--fh-blue);
+  color: var(--fh-blue);
+}
+
+.fh-wb-class-chip[data-active="true"] {
+  border-color: var(--fh-blue);
+  background: var(--fh-soft);
+  color: var(--fh-blue);
+  font-weight: 600;
+}
+
+.fh-wb-class-2xx b { color: var(--fh-green); }
+.fh-wb-class-4xx b { color: var(--fh-amber); }
+.fh-wb-class-5xx b { color: var(--fh-red); }
+
+.fh-wb-trend-panel {
+  padding: 14px 24px 16px;
+  border-top: 1px solid var(--fh-line);
+  background: var(--fh-faint);
+}
+
+.fh-wb-trend-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fh-sub);
+}
+
+.fh-wb-trend-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px dashed var(--fh-line);
+  border-radius: var(--fh-radius-sm);
+  color: var(--fh-muted);
+  font-size: 12.5px;
+}
+
+.fh-wb-trend-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 92px;
+  padding: 8px 4px 0;
+}
+
+.fh-wb-trend-col {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  color: var(--fh-muted);
+  font: inherit;
+}
+
+.fh-wb-trend-col:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.fh-wb-trend-track {
+  width: 100%;
+  max-width: 36px;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  border-bottom: 1px solid var(--fh-line);
+}
+
+.fh-wb-trend-bar {
+  position: relative;
+  width: 100%;
+  border-radius: 3px 3px 0 0;
+  background: color-mix(in srgb, var(--fh-blue) 78%, transparent);
+  display: flex;
+  align-items: flex-end;
+  overflow: hidden;
+  transition: filter 0.14s ease;
+}
+
+.fh-wb-trend-bar-err {
+  width: 100%;
+  background: color-mix(in srgb, var(--fh-red) 82%, transparent);
+}
+
+.fh-wb-trend-col:hover:not(:disabled) .fh-wb-trend-bar,
+.fh-wb-trend-col[data-selected="true"] .fh-wb-trend-bar {
+  filter: brightness(1.1);
+  box-shadow: 0 0 0 2px var(--fh-soft);
+}
+
+.fh-wb-trend-axis {
+  font-size: 11px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+/* Diagnosis evidence tiers (Task F) */
+.fh-wb-tier-facts {
+  border-left: 3px solid var(--fh-green);
+}
+
+.fh-wb-tier-denied {
+  border-left: 3px solid var(--fh-red);
+}
+
+.fh-wb-tier-failed {
+  border-left: 3px solid var(--fh-amber);
+}
+
+/* Additional narrow-viewport polish */
+@container fh-wb (max-width: 780px) {
+  .fh-wb-trend-panel {
+    padding: 12px 16px 14px;
+  }
+
+  .fh-wb-actions {
+    gap: 10px;
+  }
+}
+
 /* Container-based responsive rules (adapts to DSH sidebar state & narrow viewports) */
 @container fh-wb (max-width: 1120px) {
   .fh-wb-wrap {

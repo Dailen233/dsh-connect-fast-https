@@ -7,13 +7,14 @@ import type {
   AsyncState,
   DataMode,
   LogKind,
+  ServerDetailTab,
   ServerListSnapshot,
   ServerObservation,
   ServerSummary,
   WorkbenchTimezone,
 } from '../../contracts/workbench'
 import { formatTimestamp, formatTimezoneLabel } from '../utils/format'
-import { Button, SearchInput, SegmentedControl } from '../components/Controls'
+import { Button, SearchInput, SegmentedControl, SelectField } from '../components/Controls'
 import { DataTable, type TableColumn } from '../components/DataTable'
 import { Icon } from '../components/Icons'
 import { MetricTile } from '../components/MetricCard'
@@ -22,6 +23,26 @@ import { EmptyState, InfoBanner, ProblemPanel, SkeletonLines } from '../componen
 import { StatusDot, Tag } from '../components/StatusTag'
 
 type FilterGroup = 'all' | 'untested' | 'ok' | 'issue'
+type SortKey = 'id-asc' | 'issue-first' | 'recent'
+
+function issueRank(obs: ServerObservation | undefined): number {
+  if (!obs) return 2
+  switch (obs.status) {
+    case 'error':
+      return 0
+    case 'missing':
+    case 'unknown':
+    case 'restricted':
+    case 'partial':
+      return 1
+    case 'cancelled':
+      return 2
+    case 'empty':
+      return 3
+    case 'ok':
+      return 4
+  }
+}
 
 export function OverviewPage({
   dataMode,
@@ -39,11 +60,12 @@ export function OverviewPage({
   timezone: WorkbenchTimezone
   onRefresh: () => void
   onNewPatrol: () => void
-  onOpenDetail: (serverId: string) => void
+  onOpenDetail: (serverId: string, tab?: ServerDetailTab) => void
   onOpenLogs: (serverId: string, kind: LogKind) => void
 }) {
   const [group, setGroup] = useState<FilterGroup>('all')
   const [query, setQuery] = useState('')
+  const [sortBy, setSortBy] = useState<SortKey>('id-asc')
 
   const servers = serversState.data?.servers ?? []
 
@@ -65,7 +87,7 @@ export function OverviewPage({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase()
-    return servers.filter((server) => {
+    const list = servers.filter((server) => {
       const obs = observations[server.id]
       if (group === 'untested' && obs) return false
       if (group === 'ok' && (!obs || (obs.status !== 'ok' && obs.status !== 'empty'))) return false
@@ -78,7 +100,22 @@ export function OverviewPage({
       if (!q) return true
       return `${server.id} ${server.label}`.toLowerCase().includes(q)
     })
-  }, [group, observations, query, servers])
+    if (sortBy === 'issue-first') {
+      return [...list].sort((a, b) => {
+        const diff = issueRank(observations[a.id]) - issueRank(observations[b.id])
+        return diff !== 0 ? diff : a.id.localeCompare(b.id)
+      })
+    }
+    if (sortBy === 'recent') {
+      return [...list].sort((a, b) => {
+        const ta = observations[a.id]?.observedAt ?? ''
+        const tb = observations[b.id]?.observedAt ?? ''
+        if (ta !== tb) return tb.localeCompare(ta)
+        return a.id.localeCompare(b.id)
+      })
+    }
+    return [...list].sort((a, b) => a.id.localeCompare(b.id))
+  }, [group, observations, query, servers, sortBy])
 
   const columns: TableColumn<ServerSummary>[] = [
     {
@@ -164,14 +201,17 @@ export function OverviewPage({
         const obs = observations[server.id]
         return (
           <div className="fh-wb-actions">
-            <Button variant="link" onClick={() => onOpenDetail(server.id)}>
+            <Button variant="link" onClick={() => onOpenDetail(server.id, 'metrics')}>
               详情
+            </Button>
+            <Button variant="link" onClick={() => onOpenDetail(server.id, 'config')}>
+              配置
             </Button>
             <Button
               variant="link"
               onClick={() => onOpenLogs(server.id, obs?.logKind ?? 'access')}
             >
-              日志中心
+              日志
             </Button>
           </div>
         )
@@ -264,6 +304,16 @@ export function OverviewPage({
                       { value: 'untested', label: `未检测 ${counts.untested}` },
                       { value: 'ok', label: `查询成功 ${counts.ok}` },
                       { value: 'issue', label: `异常 / 受限 ${counts.issue}` },
+                    ]}
+                  />
+                  <SelectField<SortKey>
+                    label="排序方式"
+                    value={sortBy}
+                    onChange={(val) => setSortBy(val as SortKey)}
+                    options={[
+                      { value: 'id-asc', label: '按 ID 排序' },
+                      { value: 'issue-first', label: '异常优先' },
+                      { value: 'recent', label: '最近检测' },
                     ]}
                   />
                   <SearchInput

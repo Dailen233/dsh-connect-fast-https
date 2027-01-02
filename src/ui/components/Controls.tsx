@@ -2,7 +2,7 @@
  * Common buttons, selectors, search input, segmented control, and key-value lists.
  */
 
-import type { ButtonHTMLAttributes, ReactNode } from 'react'
+import { forwardRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react'
 import { Icon, type IconName } from './Icons'
 
 export type ButtonVariant = 'default' | 'primary' | 'link' | 'icon' | 'ghost'
@@ -14,27 +14,30 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   children?: ReactNode
 }
 
-export function Button({
-  variant = 'default',
-  icon,
-  mini = false,
-  className,
-  type = 'button',
-  children,
-  ...rest
-}: ButtonProps) {
+export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button(
+  {
+    variant = 'default',
+    icon,
+    mini = false,
+    className,
+    type = 'button',
+    children,
+    ...rest
+  },
+  ref,
+) {
   const classes = ['fh-wb-btn']
   if (variant !== 'default') classes.push(`fh-wb-btn-${variant}`)
   if (mini) classes.push('fh-wb-btn-mini')
   if (className) classes.push(className)
 
   return (
-    <button type={type} className={classes.join(' ')} {...rest}>
+    <button ref={ref} type={type} className={classes.join(' ')} {...rest}>
       {icon ? <Icon name={icon} /> : null}
       {children}
     </button>
   )
-}
+})
 
 export interface SelectOption<T extends string | number> {
   value: T
@@ -156,5 +159,39 @@ export function DetailList({
         <dd key={`${item.label}-dd`}>{item.value}</dd>,
       ])}
     </dl>
+  )
+}
+
+export function TruncatedText({
+  text,
+  maxLength = 64,
+  mono = false,
+}: {
+  text: string
+  maxLength?: number
+  mono?: boolean
+}) {
+  const [expanded, setExpanded] = useState(false)
+  if (text.length <= maxLength) {
+    return <span className={mono ? 'fh-wb-mono' : undefined}>{text}</span>
+  }
+  const shown = expanded ? text : `${text.slice(0, maxLength)}…`
+  return (
+    <span className="fh-wb-trunc-wrap">
+      <span className={mono ? 'fh-wb-mono' : undefined} title={text}>
+        {shown}
+      </span>
+      <button
+        type="button"
+        className="fh-wb-trunc-toggle"
+        aria-expanded={expanded}
+        onClick={(e) => {
+          e.stopPropagation()
+          setExpanded((prev) => !prev)
+        }}
+      >
+        {expanded ? '收起' : '展开'}
+      </button>
+    </span>
   )
 }

@@ -1,7 +1,12 @@
 /**
- * Page 5: 服务器详情 (Server Detail) — six independent read-only dimensions
- * (probe, service, runtime, configTest, siteList, certList).
- * Failure in one dimension never erases data returned by other authorized checks.
+ * Page 5: 服务器详情 (Server Detail) — Tasks A/B/C/D.
+ *
+ * Six independent read-only dimensions (probe, service, runtime, configTest,
+ * siteList, certList) plus on-demand `site/show` drawer, `cert/check` drawer,
+ * and `config/show` sanitized read-only viewer.
+ *
+ * Missing metrics are rendered as `未获取` — never fabricated as `0`.
+ * Failure in one dimension never wipes data returned by other authorized checks.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -9,27 +14,43 @@ import {
   createIdleState,
   isAbortError,
   type AsyncState,
+  type CertCheckData,
+  type CertItem,
   type CertListData,
+  type ConfigShowData,
   type ConfigTestData,
   type LogKind,
   type OperationResult,
   type ProbeData,
   type RuntimeStatusData,
+  type ServerDetailTab,
   type ServerObservation,
   type ServerSummary,
   type ServiceStatusData,
+  type SiteDetailData,
+  type SiteItem,
   type SiteListData,
   type WorkbenchDataPort,
   type WorkbenchTimezone,
 } from '../../contracts/workbench'
-import { describeError, formatTimestamp, formatTimezoneLabel } from '../utils/format'
+import {
+  computeCertMeta,
+  describeError,
+  formatDuration,
+  formatTimestamp,
+  formatTimezoneLabel,
+} from '../utils/format'
+import { CertDetailDrawer } from '../components/CertDetailDrawer'
+import { ConfigViewer } from '../components/ConfigViewer'
 import { Button, KeyValueList, SegmentedControl, SelectField } from '../components/Controls'
 import { MetricStrip } from '../components/MetricCard'
 import { PageHeader } from '../components/PageHeader'
-import { EmptyState, InfoBanner, ProblemPanel, SkeletonLines } from '../components/StateFeedback'
-import { StatusDot } from '../components/StatusTag'
+import { SiteDetailDrawer } from '../components/SiteDetailDrawer'
+import { EmptyState, InfoBanner, LoadingState, ProblemPanel, SkeletonLines } from '../components/StateFeedback'
+import { StatusDot, Tag } from '../components/StatusTag'
 
-type DetailTab = 'metrics' | 'sites' | 'certs'
+const DETAIL_KEYS = ['probe', 'service', 'runtime', 'configTest', 'sites', 'certs'] as const
+type DetailDimensionKey = (typeof DETAIL_KEYS)[number]
 
 interface DetailStates {
   serverId: string
@@ -52,9 +73,6 @@ function emptyDetailStates(serverId: string): DetailStates {
     certs: createIdleState(),
   }
 }
-
-const DETAIL_KEYS = ['probe', 'service', 'runtime', 'configTest', 'sites', 'certs'] as const
-type DetailDimensionKey = (typeof DETAIL_KEYS)[number]
 
 function summarizeDetailObservation(
   targetId: string,
@@ -127,11 +145,40 @@ function summarizeDetailObservation(
   }
 }
 
+function metricValue(val: number | null | undefined): string {
+  return typeof val === 'number' && Number.isFinite(val) ? String(val) : '未获取'
+}
+
+/**
+ * Transitions in-flight (`phase === 'loading'`) entries to `'cancelled'`
+ * without discarding any completed cache (`success` / `error` / `idle`) or
+ * previously fetched `data`.
+ */
+function settleLoadingMapEntries<T>(
+  prev: Record<string, AsyncState<T>>,
+  targetKey?: string,
+): Record<string, AsyncState<T>> {
+  let changed = false
+  let next: Record<string, AsyncState<T>> | null = null
+  const keys = targetKey !== undefined ? [targetKey] : Object.keys(prev)
+  for (const key of keys) {
+    const entry = prev[key]
+    if (entry && entry.phase === 'loading') {
+      if (!next) next = { ...prev }
+      next[key] = { ...entry, phase: 'cancelled' }
+      changed = true
+    }
+  }
+  return changed && next ? next : prev
+}
+
 export function ServerDetailPage({
   port,
   servers,
   serverId,
   onChangeServer,
+  activeTab,
+  onChangeTab,
   timezone,
   onBackOverview,
   onOpenDiagnosis,
@@ -143,6 +190,8 @@ export function ServerDetailPage({
   servers: readonly ServerSummary[]
   serverId: string
   onChangeServer: (serverId: string) => void
+  activeTab: ServerDetailTab
+  onChangeTab: (tab: ServerDetailTab) => void
   timezone: WorkbenchTimezone
   onBackOverview: () => void
   onOpenDiagnosis: (serverId: string) => void
@@ -150,8 +199,25 @@ export function ServerDetailPage({
   onOpenSettings: (serverId: string) => void
   onRecordObservation: (obs: ServerObservation) => void
 }) {
-  const [tab, setTab] = useState<DetailTab>('metrics')
   const [states, setStates] = useState<DetailStates>(() => emptyDetailStates(serverId))
+
+  // On-demand Site detail drawer state & cache (zero prefetch).
+  const [selectedSiteName, setSelectedSiteName] = useState<string | null>(null)
+  const [siteCache, setSiteCache] = useState<Record<string, AsyncState<OperationResult<SiteDetailData>>>>({})
+  const siteAbortRef = useRef<AbortController | null>(null)
+  const siteSeqRef = useRef(0)
+
+  // On-demand Cert detail drawer & manual cert/check state.
+  const [selectedCert, setSelectedCert] = useState<CertItem | null>(null)
+  const [certCheckInput, setCertCheckInput] = useState('')
+  const [certCheckMap, setCertCheckMap] = useState<Record<string, AsyncState<OperationResult<CertCheckData>>>>({})
+  const certAbortRef = useRef<AbortController | null>(null)
+  const certSeqRef = useRef(0)
+
+  // On-demand Config viewer (`config/show`) state, keyed per server.
+  const [configShowMap, setConfigShowMap] = useState<Record<string, AsyncState<OperationResult<ConfigShowData>>>>({})
+  const configAbortRef = useRef<AbortController | null>(null)
+  const configSeqRef = useRef(0)
 
   const abortRef = useRef<AbortController | null>(null)
   const seqRef = useRef(0)
@@ -294,13 +360,239 @@ export function ServerDetailPage({
     onRecordObservation(summarizeDetailObservation(serverId, next, new Date().toISOString()))
   }, [onRecordObservation, serverId])
 
+  const cancelInFlightSiteDetail = useCallback(() => {
+    siteAbortRef.current?.abort()
+    siteAbortRef.current = null
+    siteSeqRef.current += 1
+    setSiteCache((prev) => settleLoadingMapEntries(prev))
+  }, [])
+
+  const cancelInFlightCertCheck = useCallback(() => {
+    certAbortRef.current?.abort()
+    certAbortRef.current = null
+    certSeqRef.current += 1
+    setCertCheckMap((prev) => settleLoadingMapEntries(prev))
+  }, [])
+
+  const cancelInFlightConfigShow = useCallback(() => {
+    configAbortRef.current?.abort()
+    configAbortRef.current = null
+    configSeqRef.current += 1
+    setConfigShowMap((prev) => settleLoadingMapEntries(prev))
+  }, [])
+
   useEffect(() => {
+    setSelectedSiteName(null)
+    setSelectedCert(null)
+    cancelInFlightSiteDetail()
+    cancelInFlightCertCheck()
+    cancelInFlightConfigShow()
     if (!serverId) return
     void loadAll(serverId)
     return () => {
       abortRef.current?.abort()
+      siteAbortRef.current?.abort()
+      certAbortRef.current?.abort()
+      configAbortRef.current?.abort()
     }
-  }, [loadAll, serverId])
+  }, [cancelInFlightCertCheck, cancelInFlightConfigShow, cancelInFlightSiteDetail, loadAll, serverId])
+
+  const loadSiteDetail = useCallback(
+    async (targetId: string, name: string, force = false) => {
+      const cacheKey = `${targetId}::${name}`
+      if (!force) {
+        const existing = siteCache[cacheKey]
+        if (existing && (existing.phase === 'success' || existing.phase === 'error')) return
+      }
+      siteAbortRef.current?.abort()
+      const controller = new AbortController()
+      siteAbortRef.current = controller
+      const seq = ++siteSeqRef.current
+
+      setSiteCache((prev) => {
+        const settled = settleLoadingMapEntries(prev)
+        return {
+          ...settled,
+          [cacheKey]: {
+            phase: 'loading',
+            data: settled[cacheKey]?.data ?? null,
+            error: null,
+            updatedAt: settled[cacheKey]?.updatedAt ?? null,
+          },
+        }
+      })
+
+      try {
+        const res = await port.getSiteShow(targetId, name, controller.signal)
+        if (seq !== siteSeqRef.current) return
+        if (controller.signal.aborted) {
+          if (siteAbortRef.current === controller) siteAbortRef.current = null
+          setSiteCache((prev) => settleLoadingMapEntries(prev, cacheKey))
+          return
+        }
+        if (siteAbortRef.current === controller) siteAbortRef.current = null
+        setSiteCache((prev) => ({
+          ...prev,
+          [cacheKey]: {
+            phase: res.success ? 'success' : 'error',
+            data: res,
+            error: res.success ? null : res.error,
+            updatedAt: res.observedAt,
+          },
+        }))
+      } catch (error) {
+        if (seq !== siteSeqRef.current) return
+        if (controller.signal.aborted || isAbortError(error, controller.signal)) {
+          if (siteAbortRef.current === controller) siteAbortRef.current = null
+          setSiteCache((prev) => settleLoadingMapEntries(prev, cacheKey))
+          return
+        }
+        if (siteAbortRef.current === controller) siteAbortRef.current = null
+        setSiteCache((prev) => ({
+          ...prev,
+          [cacheKey]: {
+            phase: 'error',
+            data: null,
+            error: { code: 'CONNECTION_FAILED', message: error instanceof Error ? error.message : '读取站点详情失败' },
+            updatedAt: new Date().toISOString(),
+          },
+        }))
+      }
+    },
+    [port, siteCache],
+  )
+
+  const openSiteDrawer = useCallback(
+    (name: string) => {
+      setSelectedSiteName(name)
+      if (serverId) void loadSiteDetail(serverId, name, false)
+    },
+    [loadSiteDetail, serverId],
+  )
+
+  const runCertCheck = useCallback(
+    async (domainInput: string) => {
+      const domain = domainInput.trim()
+      if (!serverId || !domain) return
+      const key = `${serverId}::${domain.toLowerCase()}`
+      certAbortRef.current?.abort()
+      const controller = new AbortController()
+      certAbortRef.current = controller
+      const seq = ++certSeqRef.current
+
+      setCertCheckMap((prev) => {
+        const settled = settleLoadingMapEntries(prev)
+        return {
+          ...settled,
+          [key]: {
+            phase: 'loading',
+            data: settled[key]?.data ?? null,
+            error: null,
+            updatedAt: settled[key]?.updatedAt ?? null,
+          },
+        }
+      })
+
+      try {
+        const res = await port.checkCert(serverId, domain, controller.signal)
+        if (seq !== certSeqRef.current) return
+        if (controller.signal.aborted) {
+          if (certAbortRef.current === controller) certAbortRef.current = null
+          setCertCheckMap((prev) => settleLoadingMapEntries(prev, key))
+          return
+        }
+        if (certAbortRef.current === controller) certAbortRef.current = null
+        setCertCheckMap((prev) => ({
+          ...prev,
+          [key]: {
+            phase: res.success ? 'success' : 'error',
+            data: res,
+            error: res.success ? null : res.error,
+            updatedAt: res.observedAt,
+          },
+        }))
+      } catch (error) {
+        if (seq !== certSeqRef.current) return
+        if (controller.signal.aborted || isAbortError(error, controller.signal)) {
+          if (certAbortRef.current === controller) certAbortRef.current = null
+          setCertCheckMap((prev) => settleLoadingMapEntries(prev, key))
+          return
+        }
+        if (certAbortRef.current === controller) certAbortRef.current = null
+        setCertCheckMap((prev) => ({
+          ...prev,
+          [key]: {
+            phase: 'error',
+            data: null,
+            error: { code: 'CONNECTION_FAILED', message: error instanceof Error ? error.message : '证书检查失败' },
+            updatedAt: new Date().toISOString(),
+          },
+        }))
+      }
+    },
+    [port, serverId],
+  )
+
+  const loadConfigShow = useCallback(
+    async (targetId: string) => {
+      if (!targetId) return
+      configAbortRef.current?.abort()
+      const controller = new AbortController()
+      configAbortRef.current = controller
+      const seq = ++configSeqRef.current
+
+      setConfigShowMap((prev) => {
+        const settled = settleLoadingMapEntries(prev)
+        return {
+          ...settled,
+          [targetId]: {
+            phase: 'loading',
+            data: settled[targetId]?.data ?? null,
+            error: null,
+            updatedAt: settled[targetId]?.updatedAt ?? null,
+          },
+        }
+      })
+
+      try {
+        const res = await port.getConfigShow(targetId, controller.signal)
+        if (seq !== configSeqRef.current) return
+        if (controller.signal.aborted) {
+          if (configAbortRef.current === controller) configAbortRef.current = null
+          setConfigShowMap((prev) => settleLoadingMapEntries(prev, targetId))
+          return
+        }
+        if (configAbortRef.current === controller) configAbortRef.current = null
+        setConfigShowMap((prev) => ({
+          ...prev,
+          [targetId]: {
+            phase: res.success ? 'success' : 'error',
+            data: res,
+            error: res.success ? null : res.error,
+            updatedAt: res.observedAt,
+          },
+        }))
+      } catch (error) {
+        if (seq !== configSeqRef.current) return
+        if (controller.signal.aborted || isAbortError(error, controller.signal)) {
+          if (configAbortRef.current === controller) configAbortRef.current = null
+          setConfigShowMap((prev) => settleLoadingMapEntries(prev, targetId))
+          return
+        }
+        if (configAbortRef.current === controller) configAbortRef.current = null
+        setConfigShowMap((prev) => ({
+          ...prev,
+          [targetId]: {
+            phase: 'error',
+            data: null,
+            error: { code: 'CONNECTION_FAILED', message: error instanceof Error ? error.message : '读取配置失败' },
+            updatedAt: new Date().toISOString(),
+          },
+        }))
+      }
+    },
+    [port],
+  )
 
   const retryOne = (key: DetailDimensionKey) => {
     const controller =
@@ -311,64 +603,22 @@ export function ServerDetailPage({
     const seq = seqRef.current
     switch (key) {
       case 'probe':
-        void runDimension(
-          serverId,
-          seq,
-          controller.signal,
-          'probe',
-          () => port.probeServer(serverId, controller.signal),
-          true,
-        )
+        void runDimension(serverId, seq, controller.signal, 'probe', () => port.probeServer(serverId, controller.signal), true)
         break
       case 'service':
-        void runDimension(
-          serverId,
-          seq,
-          controller.signal,
-          'service',
-          () => port.getServiceStatus(serverId, controller.signal),
-          true,
-        )
+        void runDimension(serverId, seq, controller.signal, 'service', () => port.getServiceStatus(serverId, controller.signal), true)
         break
       case 'runtime':
-        void runDimension(
-          serverId,
-          seq,
-          controller.signal,
-          'runtime',
-          () => port.getRuntimeStatus(serverId, controller.signal),
-          true,
-        )
+        void runDimension(serverId, seq, controller.signal, 'runtime', () => port.getRuntimeStatus(serverId, controller.signal), true)
         break
       case 'configTest':
-        void runDimension(
-          serverId,
-          seq,
-          controller.signal,
-          'configTest',
-          () => port.getConfigTest(serverId, controller.signal),
-          true,
-        )
+        void runDimension(serverId, seq, controller.signal, 'configTest', () => port.getConfigTest(serverId, controller.signal), true)
         break
       case 'sites':
-        void runDimension(
-          serverId,
-          seq,
-          controller.signal,
-          'sites',
-          () => port.getSiteList(serverId, controller.signal),
-          true,
-        )
+        void runDimension(serverId, seq, controller.signal, 'sites', () => port.getSiteList(serverId, controller.signal), true)
         break
       case 'certs':
-        void runDimension(
-          serverId,
-          seq,
-          controller.signal,
-          'certs',
-          () => port.getCertList(serverId, controller.signal),
-          true,
-        )
+        void runDimension(serverId, seq, controller.signal, 'certs', () => port.getCertList(serverId, controller.signal), true)
         break
     }
   }
@@ -380,11 +630,16 @@ export function ServerDetailPage({
   const serviceData = current.service.data?.success ? current.service.data.data : null
   const configData = current.configTest.data?.success ? current.configTest.data.data : null
   const probeData = current.probe.data?.success ? current.probe.data.data : null
-  const siteList = current.sites.data?.success && Array.isArray(current.sites.data.data?.sites)
-    ? current.sites.data.data.sites
-    : null
+  const siteList: SiteItem[] | null =
+    current.sites.data?.success && Array.isArray(current.sites.data.data?.sites)
+      ? current.sites.data.data.sites
+      : null
   const certListRaw = current.certs.data?.success ? current.certs.data.data : null
-  const certList = certListRaw
+  const renewBeforeDays =
+    typeof certListRaw?.renew_before_days === 'number' && certListRaw.renew_before_days > 0
+      ? certListRaw.renew_before_days
+      : 30
+  const certList: CertItem[] | null = certListRaw
     ? Array.isArray(certListRaw.certs)
       ? certListRaw.certs
       : Array.isArray(certListRaw.certificates)
@@ -404,29 +659,33 @@ export function ServerDetailPage({
   const runtimeReqTotal = runtimeData?.requests?.total ?? runtimeData?.req_total ?? null
   const runtimeReqActive = runtimeData?.requests?.active ?? null
   const runtimeConnAccepted =
-    runtimeData?.connections?.accepted_total ??
-    runtimeData?.conn_accepted ??
-    runtimeData?.accepted_total ??
-    null
+    runtimeData?.connections?.accepted_total ?? runtimeData?.conn_accepted ?? runtimeData?.accepted_total ?? null
   const runtimeConnActive = runtimeData?.connections?.active ?? runtimeData?.active_connections ?? null
+  const runtimeConnClosed = runtimeData?.connections?.closed_total ?? runtimeData?.conn_closed ?? null
+  const runtimeConnRejected = runtimeData?.connections?.rejected_total ?? null
+  const runtimeUptime = runtimeData?.uptime_seconds ?? runtimeData?.uptime_secs ?? null
 
   const runtimeStripValue =
     current.runtime.phase === 'loading'
       ? '查询中'
-      : runtimeData
-        ? runtimeStateText
-        : current.runtime.error
-          ? current.runtime.error.code
-          : '未检测'
+      : current.runtime.phase === 'cancelled'
+        ? '已取消'
+        : runtimeData
+          ? runtimeStateText
+          : current.runtime.error
+            ? current.runtime.error.code
+            : '未获取'
 
   const serviceStripValue =
     current.service.phase === 'loading'
       ? '查询中'
-      : serviceData
-        ? String(serviceData.status ?? (serviceData.running ? 'running' : 'unknown'))
-        : current.service.error
-          ? '不可用'
-          : '未检测'
+      : current.service.phase === 'cancelled'
+        ? '已取消'
+        : serviceData
+          ? String(serviceData.status ?? (serviceData.running ? 'running' : 'unknown'))
+          : current.service.error
+            ? '不可用'
+            : '未获取'
 
   const configErrorCode = current.configTest.error?.code
   const configTestFailed =
@@ -444,15 +703,45 @@ export function ServerDetailPage({
             ? '校验未通过'
             : current.configTest.error
               ? '无法执行'
-              : '未检测'
+              : '未获取'
 
-  const anyLoading =
-    current.probe.phase === 'loading' ||
-    current.service.phase === 'loading' ||
-    current.runtime.phase === 'loading' ||
-    current.configTest.phase === 'loading' ||
-    current.sites.phase === 'loading' ||
-    current.certs.phase === 'loading'
+  const anyLoading = DETAIL_KEYS.some((k) => current[k].phase === 'loading')
+  const latestUpdate = DETAIL_KEYS.map((k) => current[k].updatedAt)
+    .filter((v): v is string => typeof v === 'string' && v.length > 0)
+    .sort()
+    .at(-1)
+
+  const activeSiteItem =
+    selectedSiteName && siteList ? siteList.find((s) => s.name === selectedSiteName) ?? null : null
+  const activeSiteState =
+    selectedSiteName && serverId
+      ? siteCache[`${serverId}::${selectedSiteName}`] ?? createIdleState<OperationResult<SiteDetailData>>()
+      : createIdleState<OperationResult<SiteDetailData>>()
+
+  const activeCertDomain = selectedCert ? computeCertMeta(selectedCert, renewBeforeDays).primaryDomain : ''
+  const activeCertCheckState =
+    activeCertDomain && activeCertDomain !== '—' && serverId
+      ? certCheckMap[`${serverId}::${activeCertDomain.toLowerCase()}`] ??
+        createIdleState<OperationResult<CertCheckData>>()
+      : createIdleState<OperationResult<CertCheckData>>()
+
+  const manualCertKey = certCheckInput.trim() && serverId
+    ? `${serverId}::${certCheckInput.trim().toLowerCase()}`
+    : ''
+  const manualCertCheckState = manualCertKey
+    ? certCheckMap[manualCertKey] ?? createIdleState<OperationResult<CertCheckData>>()
+    : createIdleState<OperationResult<CertCheckData>>()
+
+  const configShowState = serverId
+    ? configShowMap[serverId] ?? createIdleState<OperationResult<ConfigShowData>>()
+    : createIdleState<OperationResult<ConfigShowData>>()
+
+  const certSummaryText =
+    certList === null
+      ? '未获取'
+      : certList.length === 0
+        ? '0 张（空列表）'
+        : `${certList.length} 张`
 
   return (
     <>
@@ -465,13 +754,18 @@ export function ServerDetailPage({
             value={serverId}
             onChange={(val) => {
               onChangeServer(val)
-              setTab('metrics')
+              onChangeTab('metrics')
             }}
             options={servers.map((s) => ({ value: s.id, label: s.id }))}
           />
         }
         actions={
           <>
+            {latestUpdate ? (
+              <small>
+                更新 {formatTimestamp(latestUpdate, timezone)} {formatTimezoneLabel(timezone)}
+              </small>
+            ) : null}
             <Button onClick={onBackOverview}>返回总览</Button>
             {anyLoading ? (
               <Button icon="stop" onClick={cancelRefresh}>
@@ -539,7 +833,7 @@ export function ServerDetailPage({
                   ? '…'
                   : siteList !== null
                     ? siteList.length
-                    : '未取得',
+                    : '未获取',
               unit: siteList !== null ? '个' : undefined,
             },
           ]}
@@ -555,25 +849,30 @@ export function ServerDetailPage({
                     ? `CLI ${probeData.cli_version}`
                     : current.probe.phase === 'loading'
                       ? '探测版本中...'
-                      : '版本未取得'}
+                      : '版本未获取'}
+                  {anyLoading ? ' · 刷新中' : ''}
                 </small>
               </div>
               <div className="fh-wb-box">
-                <div style={{ marginBottom: 14 }}>
-                  <SegmentedControl<DetailTab>
-                    value={tab}
-                    onChange={setTab}
+                <div style={{ marginBottom: 16 }}>
+                  <SegmentedControl<ServerDetailTab>
+                    ariaLabel="服务器详情标签"
+                    value={activeTab}
+                    onChange={onChangeTab}
                     options={[
                       { value: 'metrics', label: '运行指标' },
-                      { value: 'sites', label: '站点' },
-                      { value: 'certs', label: '证书' },
+                      { value: 'sites', label: `站点${siteList ? ` (${siteList.length})` : ''}` },
+                      { value: 'certs', label: `证书${certList ? ` (${certList.length})` : ''}` },
+                      { value: 'config', label: '配置' },
                     ]}
                   />
                 </div>
 
-                {tab === 'metrics' ? (
+                {activeTab === 'metrics' ? (
                   current.runtime.phase === 'loading' ? (
-                    <SkeletonLines rows={4} />
+                    <SkeletonLines rows={6} />
+                  ) : current.runtime.phase === 'cancelled' ? (
+                    <InfoBanner tone="blue">已取消本次运行时快照查询。</InfoBanner>
                   ) : current.runtime.phase === 'error' && current.runtime.error ? (
                     <ProblemPanel
                       code={current.runtime.error.code}
@@ -581,40 +880,47 @@ export function ServerDetailPage({
                       onRetry={() => retryOne('runtime')}
                     />
                   ) : runtimeData ? (
-                    <>
-                      <KeyValueList
-                        items={[
-                          { key: '运行状态', value: runtimeStateText || '—' },
-                          { key: '进程 ID', value: runtimeData.pid != null ? String(runtimeData.pid) : '—' },
-                          {
-                            key: '启动时间',
-                            value: runtimeData.started_at
-                              ? formatTimestamp(runtimeData.started_at, timezone, { includeDate: true })
-                              : '—',
-                          },
-                          {
-                            key: '累计请求',
-                            value: runtimeReqTotal != null ? String(runtimeReqTotal) : '—',
-                          },
-                          ...(runtimeReqActive != null
-                            ? [{ key: '当前活跃请求', value: String(runtimeReqActive) }]
-                            : []),
-                          {
-                            key: '累计接入连接',
-                            value: runtimeConnAccepted != null ? String(runtimeConnAccepted) : '—',
-                          },
-                          ...(runtimeConnActive != null
-                            ? [{ key: '当前活跃连接', value: String(runtimeConnActive) }]
-                            : []),
-                        ]}
-                      />
-                    </>
+                    <KeyValueList
+                      items={[
+                        {
+                          key: '运行时状态',
+                          value: (
+                            <StatusDot
+                              label={runtimeStateText || '未知'}
+                              tone={runtimeStateText === 'running' ? 'green' : 'amber'}
+                            />
+                          ),
+                        },
+                        { key: '进程 ID', value: metricValue(runtimeData.pid) },
+                        {
+                          key: '启动时间',
+                          value: runtimeData.started_at
+                            ? `${formatTimestamp(runtimeData.started_at, timezone, { includeDate: true })} ${formatTimezoneLabel(timezone)}`
+                            : '未获取',
+                        },
+                        { key: '运行时长', value: formatDuration(runtimeUptime) },
+                        { key: '当前连接数', value: metricValue(runtimeConnActive) },
+                        { key: '累计连接数', value: metricValue(runtimeConnAccepted) },
+                        { key: '已关闭 / 拒绝连接', value: `${metricValue(runtimeConnClosed)} / ${metricValue(runtimeConnRejected)}` },
+                        { key: '当前活跃请求', value: metricValue(runtimeReqActive) },
+                        { key: '累计请求数', value: metricValue(runtimeReqTotal) },
+                        {
+                          key: '观测时间',
+                          value: runtimeData.observed_at
+                            ? `${formatTimestamp(runtimeData.observed_at, timezone, { includeDate: true })} ${formatTimezoneLabel(timezone)}`
+                            : '未获取',
+                        },
+                        { key: '站点 / 证书摘要', value: `${siteList !== null ? `${siteList.length} 个站点` : '站点未获取'} · 证书 ${certSummaryText}` },
+                      ]}
+                    />
                   ) : (
                     <EmptyState icon="pulse" title="暂无运行指标" description="点击刷新全部以获取快照。" />
                   )
-                ) : tab === 'sites' ? (
+                ) : activeTab === 'sites' ? (
                   current.sites.phase === 'loading' ? (
                     <SkeletonLines rows={4} />
+                  ) : current.sites.phase === 'cancelled' ? (
+                    <InfoBanner tone="blue">已取消本次站点列表查询。</InfoBanner>
                   ) : current.sites.phase === 'error' && current.sites.error ? (
                     <ProblemPanel
                       code={current.sites.error.code}
@@ -622,68 +928,228 @@ export function ServerDetailPage({
                       onRetry={() => retryOne('sites')}
                     />
                   ) : siteList && siteList.length > 0 ? (
-                    <div className="fh-wb-stack">
-                      {siteList.map((site, idx) => (
-                        <div key={site.name ?? idx} className="fh-wb-evidence" style={{ marginTop: 0 }}>
-                          <KeyValueList
-                            items={[
-                              { key: '站点名', value: site.name ?? '—' },
-                              { key: '域名', value: site.server_name ?? '—' },
-                              { key: '监听', value: String(site.listen ?? site.port ?? '—') },
-                              {
-                                key: '状态',
-                                value: (
+                    <div className="fh-wb-scroll">
+                      <table className="fh-wb-table fh-wb-table-clickable">
+                        <thead>
+                          <tr>
+                            <th>站点名称</th>
+                            <th>域名</th>
+                            <th className="fh-wb-optional">监听</th>
+                            <th>状态</th>
+                            <th style={{ textAlign: 'right' }}>操作</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {siteList.map((site, idx) => {
+                            const name = site.name ?? ''
+                            return (
+                              <tr
+                                key={name || idx}
+                                data-selected={name && selectedSiteName === name ? 'true' : undefined}
+                                onClick={() => {
+                                  if (name) openSiteDrawer(name)
+                                }}
+                              >
+                                <td>
+                                  <b>{name || '—'}</b>
+                                </td>
+                                <td className="fh-wb-mono">{site.server_name ?? '—'}</td>
+                                <td className="fh-wb-optional">
+                                  {Array.isArray(site.listen)
+                                    ? site.listen.join(', ')
+                                    : String(site.listen ?? site.port ?? '未获取')}
+                                </td>
+                                <td>
                                   <StatusDot
-                                    label={site.enabled === false ? '未启用' : '已启用'}
-                                    tone={site.enabled === false ? 'dim' : 'green'}
+                                    label={
+                                      site.enabled === false
+                                        ? '未启用'
+                                        : site.enabled === true
+                                          ? '已启用'
+                                          : '未获取'
+                                    }
+                                    tone={site.enabled === true ? 'green' : 'dim'}
                                   />
-                                ),
-                              },
-                            ]}
-                          />
-                        </div>
-                      ))}
+                                </td>
+                                <td style={{ textAlign: 'right' }}>
+                                  <Button
+                                    variant="link"
+                                    disabled={!name}
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      if (name) openSiteDrawer(name)
+                                    }}
+                                  >
+                                    查看详情
+                                  </Button>
+                                </td>
+                              </tr>
+                            )
+                          })}
+                        </tbody>
+                      </table>
                     </div>
                   ) : (
-                    <EmptyState icon="servers" title="站点列表为空" description="远端合法返回 0 个站点。" />
+                    <EmptyState
+                      icon="servers"
+                      title="站点列表为空"
+                      description="远端合法返回 0 个站点；未自动推断存在未启用站点。"
+                    />
                   )
-                ) : current.certs.phase === 'loading' ? (
-                  <SkeletonLines rows={4} />
-                ) : current.certs.phase === 'error' && current.certs.error ? (
-                  <ProblemPanel
-                    code={current.certs.error.code}
-                    message={current.certs.error.message}
-                    onRetry={() => retryOne('certs')}
-                  />
-                ) : certList && certList.length > 0 ? (
+                ) : activeTab === 'certs' ? (
                   <div className="fh-wb-stack">
-                    {certList.map((cert, idx) => (
-                      <div key={cert.domain ?? idx} className="fh-wb-evidence" style={{ marginTop: 0 }}>
-                        <KeyValueList
-                          items={[
-                            {
-                              key: '域名',
-                              value: cert.domain ?? cert.domains?.join(', ') ?? '—',
-                            },
-                            { key: '状态', value: cert.status ?? '—' },
-                            {
-                              key: '到期时间',
-                              value: cert.expires_at ?? cert.not_after ?? '—',
-                            },
-                            {
-                              key: '剩余天数',
-                              value: cert.days_left != null ? `${cert.days_left} 天` : '—',
-                            },
-                          ]}
-                        />
+                    <form
+                      className="fh-wb-cert-form"
+                      onSubmit={(e) => {
+                        e.preventDefault()
+                        void runCertCheck(certCheckInput)
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="fh-wb-select fh-wb-cert-input"
+                        aria-label="要检查证书的域名"
+                        placeholder="输入域名主动触发 cert check（例如 lab.local）"
+                        value={certCheckInput}
+                        onChange={(e) => setCertCheckInput(e.target.value)}
+                      />
+                      <Button
+                        type="submit"
+                        variant="primary"
+                        disabled={!certCheckInput.trim() || manualCertCheckState.phase === 'loading'}
+                      >
+                        {manualCertCheckState.phase === 'loading' ? '检查中...' : '检查证书'}
+                      </Button>
+                    </form>
+
+                    {manualCertCheckState.phase === 'loading' ? (
+                      <LoadingState
+                        label={`正在检查 ${certCheckInput.trim()} 证书状态...`}
+                        onCancel={cancelInFlightCertCheck}
+                      />
+                    ) : manualCertCheckState.phase === 'cancelled' ? (
+                      <InfoBanner tone="blue">
+                        已取消本次证书检查，点击「检查证书」可重新检查。
+                      </InfoBanner>
+                    ) : null}
+
+                    {manualCertCheckState.phase === 'error' && manualCertCheckState.error ? (
+                      <ProblemPanel
+                        code={manualCertCheckState.error.code}
+                        message={manualCertCheckState.error.message}
+                        onRetry={() => void runCertCheck(certCheckInput)}
+                      />
+                    ) : manualCertCheckState.data?.success && manualCertCheckState.data.data ? (
+                      <div className="fh-wb-evidence" style={{ marginTop: 0 }}>
+                        <div className="fh-wb-row">
+                          <h3>检查结果 · {manualCertCheckState.data.data.domain ?? certCheckInput.trim()}</h3>
+                          <StatusDot
+                            label={
+                              manualCertCheckState.data.data.passed === true ||
+                              manualCertCheckState.data.data.valid === true
+                                ? '通过'
+                                : manualCertCheckState.data.data.passed === false ||
+                                    manualCertCheckState.data.data.valid === false
+                                  ? '未通过'
+                                  : String(manualCertCheckState.data.data.status ?? '已返回')
+                            }
+                            tone={
+                              manualCertCheckState.data.data.passed === true ||
+                              manualCertCheckState.data.data.valid === true
+                                ? 'green'
+                                : 'amber'
+                            }
+                          />
+                        </div>
+                        <p style={{ marginTop: 6 }}>
+                          原始状态：<code>{manualCertCheckState.data.data.status ?? '—'}</code>
+                          {typeof manualCertCheckState.data.data.days_left === 'number'
+                            ? ` · 剩余 ${manualCertCheckState.data.data.days_left} 天`
+                            : ''}
+                        </p>
                       </div>
-                    ))}
+                    ) : null}
+
+                    {current.certs.phase === 'loading' ? (
+                      <SkeletonLines rows={4} />
+                    ) : current.certs.phase === 'cancelled' ? (
+                      <InfoBanner tone="blue">已取消本次证书列表查询。</InfoBanner>
+                    ) : current.certs.phase === 'error' && current.certs.error ? (
+                      <ProblemPanel
+                        code={current.certs.error.code}
+                        message={current.certs.error.message}
+                        onRetry={() => retryOne('certs')}
+                      />
+                    ) : certList && certList.length > 0 ? (
+                      <div className="fh-wb-scroll">
+                        <table className="fh-wb-table fh-wb-table-clickable">
+                          <thead>
+                            <tr>
+                              <th>证书域名</th>
+                              <th className="fh-wb-optional">签发机构</th>
+                              <th className="fh-wb-optional">到期时间</th>
+                              <th>剩余天数</th>
+                              <th>状态</th>
+                              <th style={{ textAlign: 'right' }}>操作</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {certList.map((cert, idx) => {
+                              const meta = computeCertMeta(cert, renewBeforeDays)
+                              return (
+                                <tr
+                                  key={meta.primaryDomain !== '—' ? meta.primaryDomain : idx}
+                                  onClick={() => setSelectedCert(cert)}
+                                >
+                                  <td className="fh-wb-mono">
+                                    <b>{meta.primaryDomain}</b>
+                                  </td>
+                                  <td className="fh-wb-optional">{cert.issuer ?? '未获取'}</td>
+                                  <td className="fh-wb-optional">
+                                    {meta.expiryRaw
+                                      ? formatTimestamp(meta.expiryRaw, timezone, { includeDate: true })
+                                      : '未获取'}
+                                  </td>
+                                  <td>{meta.daysLeft !== null ? `${meta.daysLeft} 天` : '未知'}</td>
+                                  <td>
+                                    <StatusDot label={meta.label} tone={meta.tone} />
+                                  </td>
+                                  <td style={{ textAlign: 'right' }}>
+                                    <Button
+                                      variant="link"
+                                      onClick={(e) => {
+                                        e.stopPropagation()
+                                        setSelectedCert(cert)
+                                      }}
+                                    >
+                                      详情
+                                    </Button>
+                                  </td>
+                                </tr>
+                              )
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <EmptyState
+                        icon="shield"
+                        title="未配置或未返回证书"
+                        description="当前目标返回空证书列表（如纯 HTTP 站点配置），不包含私钥或敏感路径。如需核查特定域名，可在上方主动输入域名执行 cert check。"
+                      />
+                    )}
+                    <div className="fh-wb-row">
+                      <Tag icon="shield">续期提醒阈值：{renewBeforeDays} 天</Tag>
+                      <Tag>零私钥展示</Tag>
+                    </div>
                   </div>
                 ) : (
-                  <EmptyState
-                    icon="shield"
-                    title="未返回证书"
-                    description="当前目标返回空证书列表（例如纯 HTTP 配置），不代表 TLS 已禁用。"
+                  <ConfigViewer
+                    configTestState={current.configTest}
+                    configShowState={configShowState}
+                    onLoadConfig={() => void loadConfigShow(serverId)}
+                    onCancelConfig={cancelInFlightConfigShow}
+                    onRetryTest={() => retryOne('configTest')}
                   />
                 )}
               </div>
@@ -699,6 +1165,8 @@ export function ServerDetailPage({
               <div className="fh-wb-box">
                 {current.service.phase === 'loading' ? (
                   <SkeletonLines rows={2} />
+                ) : current.service.phase === 'cancelled' ? (
+                  <StatusDot label="已取消" tone="dim" />
                 ) : current.service.phase === 'error' && current.service.error ? (
                   <>
                     <div className="fh-wb-row">
@@ -715,9 +1183,10 @@ export function ServerDetailPage({
                 ) : serviceData ? (
                   <KeyValueList
                     items={[
-                      { key: '状态', value: String(serviceData.status ?? '—') },
-                      { key: 'PID', value: serviceData.pid != null ? String(serviceData.pid) : '—' },
-                      { key: '来源', value: String(serviceData.source ?? '—') },
+                      { key: '服务状态', value: String(serviceData.status ?? '未知') },
+                      { key: 'PID', value: metricValue(serviceData.pid) },
+                      { key: '来源', value: String(serviceData.source ?? '未获取') },
+                      { key: '服务版本', value: serviceData.version ? String(serviceData.version) : '未获取' },
                       ...(serviceData.stale_pid !== undefined
                         ? [{ key: 'stale_pid', value: String(serviceData.stale_pid) }]
                         : []),
@@ -733,7 +1202,7 @@ export function ServerDetailPage({
           <div className="fh-wb-stack">
             <section className="fh-wb-panel">
               <div className="fh-wb-bar">
-                <h2>连接信息</h2>
+                <h2>连接与版本信息</h2>
               </div>
               <div className="fh-wb-box">
                 <KeyValueList
@@ -742,22 +1211,19 @@ export function ServerDetailPage({
                     { key: '精确 ID', value: serverId },
                     { key: '连接方式', value: server?.mode === 'local' ? '本机' : 'SSH' },
                     { key: '授权范围', value: '只读' },
-                    {
-                      key: 'CLI 版本',
-                      value: probeData?.cli_version ?? '—',
-                    },
+                    { key: 'CLI 版本', value: probeData?.cli_version ?? '未获取' },
                     {
                       key: '服务版本',
                       value:
                         probeData?.server_version !== undefined
                           ? String(probeData.server_version ?? 'null')
-                          : '—',
+                          : '未获取',
                     },
                     {
                       key: '更新时间',
                       value: current.probe.updatedAt
                         ? `${formatTimestamp(current.probe.updatedAt, timezone)} ${formatTimezoneLabel(timezone)}`
-                        : '—',
+                        : '未获取',
                     },
                   ]}
                 />
@@ -775,7 +1241,7 @@ export function ServerDetailPage({
 
             <section className="fh-wb-panel">
               <div className="fh-wb-bar">
-                <h2>配置校验</h2>
+                <h2>配置校验摘要</h2>
                 <Button variant="link" mini onClick={() => retryOne('configTest')}>
                   重试
                 </Button>
@@ -826,11 +1292,44 @@ export function ServerDetailPage({
                 ) : (
                   <p>等待查询结果。</p>
                 )}
+                <hr />
+                <Button variant="link" mini onClick={() => onChangeTab('config')}>
+                  打开只读配置查看
+                </Button>
               </div>
             </section>
           </div>
         </div>
       </div>
+
+      <SiteDetailDrawer
+        open={selectedSiteName !== null}
+        siteName={selectedSiteName}
+        listItem={activeSiteItem}
+        state={activeSiteState}
+        onClose={() => {
+          cancelInFlightSiteDetail()
+          setSelectedSiteName(null)
+        }}
+        onRefresh={() => {
+          if (serverId && selectedSiteName) void loadSiteDetail(serverId, selectedSiteName, true)
+        }}
+        onCancel={cancelInFlightSiteDetail}
+      />
+
+      <CertDetailDrawer
+        open={selectedCert !== null}
+        cert={selectedCert}
+        renewBeforeDays={renewBeforeDays}
+        timezone={timezone}
+        checkState={activeCertCheckState}
+        onClose={() => {
+          cancelInFlightCertCheck()
+          setSelectedCert(null)
+        }}
+        onCheckDomain={(domain) => void runCertCheck(domain)}
+        onCancelCheck={cancelInFlightCertCheck}
+      />
     </>
   )
 }
